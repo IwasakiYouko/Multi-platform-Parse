@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,6 +181,37 @@ func (s *Server) Prepare(old, new model.ServerConfig) (apply func(), discard fun
 	}
 	return apply, discard, nil
 }
+type TLSCertInfo struct {
+	Subject  string    `json:"subject"`
+	DNSNames []string  `json:"dns_names,omitempty"`
+	NotAfter time.Time `json:"not_after"`
+}
+
+// ReloadTLS hot-reloads the configured PEM certificate and private key from disk
+// into the active listener without rebinding ports or dropping the HTTP server.
+func (s *Server) ReloadTLS(c model.ServerConfig) (*TLSCertInfo, error) {
+	if !c.TLS {
+		return nil, errors.New("当前未启用原生 TLS")
+	}
+	cfg, err := loadTLS(c)
+	if err != nil {
+		return nil, err
+	}
+	var info TLSCertInfo
+	if len(cfg.Certificates) > 0 && len(cfg.Certificates[0].Certificate) > 0 {
+		if leaf, parseErr := x509.ParseCertificate(cfg.Certificates[0].Certificate[0]); parseErr == nil {
+			info.Subject = leaf.Subject.CommonName
+			info.DNSNames = append([]string(nil), leaf.DNSNames...)
+			info.NotAfter = leaf.NotAfter.UTC()
+		}
+	}
+	s.mu.Lock()
+	s.tls.Store(cfg)
+	s.mu.Unlock()
+	slog.Info("TLS 证书已原地热重载", "subject", info.Subject, "not_after", info.NotAfter)
+	return &info, nil
+}
+
 func (s *Server) State() State { s.mu.Lock(); defer s.mu.Unlock(); return s.state }
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()

@@ -37,6 +37,8 @@ type Manager struct {
 	downloads  int
 	transcodes int
 	changed    chan struct{}
+	config     func() model.Config
+	limits     func() (downloadConcurrency, transcodeConcurrency int, maxDiskBytes int64)
 }
 type preparation struct {
 	manager      *Manager
@@ -95,6 +97,66 @@ func New(root string) (*Manager, error) {
 	return m, nil
 }
 func (m *Manager) Root() string { return m.root }
+
+// SetConfigFunc attaches a live configuration provider so concurrency limits and
+// disk quotas take effect immediately for waiting and active media operations.
+func (m *Manager) SetConfigFunc(fn func() model.Config) {
+	m.mu.Lock()
+	m.config = fn
+	m.mu.Unlock()
+}
+
+// SetLimitsFunc attaches a lightweight scalar provider for concurrency limits and
+// disk quota so hot paths like per-chunk claim() avoid cloning the full config.
+func (m *Manager) SetLimitsFunc(fn func() (downloadConcurrency, transcodeConcurrency int, maxDiskBytes int64)) {
+	m.mu.Lock()
+	m.limits = fn
+	m.mu.Unlock()
+}
+
+// Reconfigure wakes goroutines waiting on download/transcode concurrency slots.
+func (m *Manager) Reconfigure() {
+	m.mu.Lock()
+	close(m.changed)
+	m.changed = make(chan struct{})
+	m.mu.Unlock()
+}
+
+func (m *Manager) liveLimit(transcode bool, fallback int) int {
+	if m.limits != nil {
+		dl, tc, _ := m.limits()
+		if transcode && tc >= 1 {
+			return tc
+		}
+		if !transcode && dl >= 1 {
+			return dl
+		}
+	}
+	if m.config != nil {
+		cfg := m.config()
+		if transcode && cfg.Media.TranscodeConcurrency >= 1 {
+			return cfg.Media.TranscodeConcurrency
+		}
+		if !transcode && cfg.Media.Concurrency >= 1 {
+			return cfg.Media.Concurrency
+		}
+	}
+	return fallback
+}
+
+func (m *Manager) liveMaxDiskBytes(fallback int64) int64 {
+	if m.limits != nil {
+		if _, _, v := m.limits(); v >= 1024 {
+			return v
+		}
+	}
+	if m.config != nil {
+		if v := m.config().Media.MaxDiskBytes; v >= 1024 {
+			return v
+		}
+	}
+	return fallback
+}
 func treeSize(root string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -153,12 +215,16 @@ func (m *Manager) Remove(key string) error {
 	}
 	return nil
 }
-func (m *Manager) acquire(ctx context.Context, transcode bool, limit int) (func(), error) {
-	if limit < 1 {
+func (m *Manager) acquire(ctx context.Context, transcode bool, fallbackLimit int) (func(), error) {
+	if fallbackLimit < 1 {
 		return nil, errors.New("媒体并发限制必须为正数")
 	}
 	for {
 		m.mu.Lock()
+		limit := m.liveLimit(transcode, fallbackLimit)
+		if limit < 1 {
+			limit = fallbackLimit
+		}
 		count := &m.downloads
 		if transcode {
 			count = &m.transcodes
@@ -194,7 +260,8 @@ func (p *preparation) claim(n int64) error {
 	m := p.manager
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.used > p.cfg.Media.MaxDiskBytes || n > p.cfg.Media.MaxDiskBytes-m.used {
+	maxDisk := m.liveMaxDiskBytes(p.cfg.Media.MaxDiskBytes)
+	if m.used > maxDisk || n > maxDisk-m.used {
 		return errMediaDiskLimit
 	}
 	if p.bytes > math.MaxInt64-n {

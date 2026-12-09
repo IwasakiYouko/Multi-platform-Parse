@@ -33,6 +33,16 @@ jobs:
         with:
           go-version: '1.27.3'
           cache: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - name: Typecheck and build Vite + React admin UI
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
       - name: Install pinned extractor and media runtimes
         run: |
           sudo apt-get update
@@ -186,11 +196,10 @@ jobs:
           cat >> "$RUNNER_TEMP/release-notes" <<'NOTES'
           Single-container Linux amd64 Alpine image (`alpine:3.24`) for Multi-platform-Parse. YouTube, Facebook, and Snapchat use the bundled, pinned yt-dlp/EJS/Deno runtime; all other platforms use native Go adapters.
 
-          Highlights in v2.2.0:
-          - Full 24-platform zero-tracking canonical URL purification: Xiaohongshu outputs 100% parameter-free `https://www.xiaohongshu.com/explore/{id}` by default (with an optional Admin toggle to attach `xsec_token` only while still stripping `xsec_source`), Xiaoheihe API share wrappers (`api.xiaoheihe.cn/.../share?link_id=...`) unwrap to `https://www.xiaoheihe.cn/app/bbs/link/{id}`, plus canonical normalization across Weixin Channels, Zhihu (`zhihu.link` / `/appview/p/`), Tieba, Weibo, Douban, Coolapk, Toutiao, TikTok, YouTube (`youtu.be`), and inline URLs inside `{content}`.
-          - Upgraded default video passthrough ceiling from `720p` to `1080p` (`-c:v copy` zero-reencode passthrough for compliant 1080p H.264 streams), pure-Go WebP decoding (`golang.org/x/image/webp`) preserving long screenshots up to `16384px / 50MP` without FFmpeg lock contention, Pipix unwatermarked `origin_video_download` priority, Bilibili PCDN deprioritization + `AudioBackupURLs` fallback, and smart keyframe seeking on fallback thumbnails.
-          - Product & template upgrades: 0-image / single-image long-form articles exceeding `SummaryLength` automatically emit Message 2 Full-Text Merged Forward Reader (`<= 1500` runes/node), new `{duration}` / `{raw_duration}` variables, expanded native `{tags}` & `{author}` extraction, Bilibili Opus & Weibo `livephoto` pairing, and invisible zero-width character sanitization.
-          - Refreshed Admin Console (`v2.2.0`): Sandbox Before -> After URL Purification Diff Inspector, QQ NT high-fidelity chat & expandable Merged Forward node simulator, 24-platform brand badges, tri-color cache quota bar, and one-click task/cache Sandbox replay.
+          Highlights in v2.3.0:
+          - Refactored Admin Console (Vite + React 19 + TypeScript): modular embedded UI compiled into `internal/ui/dist` via multi-stage Docker build (runtime Alpine image remains Node-free) with strict `script-src 'self'` CSP, high-density light/dark styling, and single-source Go template/URL rendering (`POST /api/template/render`).
+          - Full-chain Hot-Reload & Immediate-Effect Configuration: granular `PATCH /api/config/*` & `PATCH /api/config/platforms/{id}` with optimistic revision locking (`X-Config-Revision`), 10-minute Sudo short-term elevation (`POST /api/auth/elevate` / `lock`), Server-Sent Events live sync (`GET /api/events`), and encrypted 25-snapshot config history with one-click rollback (`GET /api/config/history`, `POST /api/config/rollback/{rev}`).
+          - Runtime Hot-Reload Fixes: queued & retried tasks read live config instead of stale snapshots; raising download/transcode concurrency immediately wakes blocked `media.Manager` waiters; shrinking `max_disk_bytes` automatically evicts oldest unleased cache entries (LRU); updating a platform Cookie immediately invalidates stale cache entries and isolates cache keys by auth fingerprint & `oversize_mode`; proxy/overseas changes reset the Douyin device pool; plus in-place TLS certificate reload (`POST /api/system/tls/reload`), candidate proxy testing, and `admin_networks` self-lockout protection.
 
           Offline / archive installation: download the `.tar.gz` image archive, `SHA256SUMS`, `compose.yaml`, `alpine-packages.txt`, and `default.env.example` from this Release. Save `default.env.example` locally as `.env.example`, verify with `sha256sum -c SHA256SUMS`, load the image archive with the command above, copy `.env.example` to `.env`, create `certs/`, and run `docker compose up -d --no-build`.
 

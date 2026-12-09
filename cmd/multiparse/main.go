@@ -32,7 +32,7 @@ import (
 	"multiparse/internal/web"
 )
 
-const version = "2.2.0"
+const version = "2.3.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -183,20 +183,32 @@ func run() error {
 				"cache_dir":       absCache,
 			}
 		},
-		PrepareConfig: func(old, new model.Config) (func(), func(), error) { return runtime.Prepare(old.Server, new.Server) },
-		ConfigChanged: func(old, new model.Config) {
+		ListenAddr:          func() string { return runtime.State().Listen },
+		PrepareConfig:       func(old, new model.Config) (func(), func(), error) { return runtime.Prepare(old.Server, new.Server) },
+		ConfigChangedReport: func(old, new model.Config) []string {
+			var effects []string
 			if old.Server.Listen != new.Server.Listen || old.Server.Port != new.Server.Port || old.Server.TLS != new.Server.TLS {
-				revoked := old
-				revoked.OneBot.Token = "revoked:" + old.OneBot.Token
-				hub.Reconfigure(revoked, new)
-			} else {
-				hub.Reconfigure(old, new)
+				effects = append(effects, "已热切换服务监听/TLS 配置")
 			}
-			service.Reconfigure(old, new)
+			revoked := hub.Reconfigure(old, new)
+			if old.OneBot.Token != new.OneBot.Token {
+				if revoked > 0 {
+					effects = append(effects, fmt.Sprintf("已更新 OneBot Token 并断开 %d 个旧连接", revoked))
+				} else {
+					effects = append(effects, "已更新 OneBot Token")
+				}
+			} else if revoked > 0 {
+				effects = append(effects, fmt.Sprintf("已按最新账号权限断开 %d 个 OneBot 连接", revoked))
+			}
+			effects = append(effects, service.ReconfigureWithReport(old, new)...)
+			return effects
 		},
-		ClearCache:  service.Cleanup,
-		DeleteCache: service.DeleteCacheEntry,
-		TestProxy:   func(ctx context.Context, platform string) error { return netx.ProxyTest(ctx, st.Config(), platform) },
+		ClearCache:          service.Cleanup,
+		DeleteCache:         service.DeleteCacheEntry,
+		TestProxy:           func(ctx context.Context, platform string) error { return netx.ProxyTest(ctx, st.Config(), platform) },
+		TestProxyWithConfig: func(ctx context.Context, cfg model.Config, platform string) error { return netx.ProxyTest(ctx, cfg, platform) },
+		ReloadTLS:           func() (any, error) { return runtime.ReloadTLS(st.Config().Server) },
+		ClearCooldowns:      service.ClearCooldowns,
 		Submit: func(ctx context.Context, raw string) (string, error) {
 			return service.Submit(ctx, model.Target{}, extractFirst(raw))
 		},
@@ -209,6 +221,12 @@ func run() error {
 		return err
 	}
 	defer admin.Close()
+	hub.SetOnStatusChange(func() {
+		admin.PublishEvent("status.patch", nil)
+	})
+	service.SetOnEvent(func(kind string, payload any) {
+		admin.PublishEvent(kind, payload)
+	})
 	mux := http.NewServeMux()
 	mux.Handle("/api/", admin.Handler())
 	mux.Handle("/healthz", admin.Handler())
@@ -239,6 +257,9 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	<-ctx.Done()
+	// Close the SSE broker before draining the HTTP server so active /api/events
+	// streams terminate promptly instead of holding Shutdown until the deadline.
+	admin.Close()
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return runtime.Close(shutdown)

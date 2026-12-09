@@ -29,7 +29,8 @@ type Account struct {
 }
 type Session struct {
 	Account
-	ExpiresAt time.Time `json:"expires_at"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	ElevatedUntil time.Time `json:"elevated_until,omitempty"`
 }
 type Ban struct {
 	IP          string    `json:"ip"`
@@ -189,7 +190,7 @@ func (s *Store) NewSession(a Account) (string, Session, error) {
 	if version != a.Version {
 		return "", Session{}, ErrSession
 	}
-	_, err = s.db.Exec("INSERT INTO sessions(hash,version,created_at,expires_at) VALUES(?,?,?,?)", digest(token), version, created.Unix(), expiry.Unix())
+	_, err = s.db.Exec("INSERT INTO sessions(hash,version,created_at,expires_at,elevated_until) VALUES(?,?,?,?,0)", digest(token), version, created.Unix(), expiry.Unix())
 	return token, Session{Account: a, ExpiresAt: expiry}, err
 }
 func (s *Store) Session(token string) (Session, error) {
@@ -199,8 +200,8 @@ func (s *Store) Session(token string) (Session, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var session Session
-	var created, expires int64
-	err := s.db.QueryRow("SELECT a.username,a.must_change,a.version,s.created_at,s.expires_at FROM sessions s JOIN admin a ON a.id=1 AND a.version=s.version WHERE s.hash=?", digest(token)).Scan(&session.Username, &session.MustChangePassword, &session.Version, &created, &expires)
+	var created, expires, elevated int64
+	err := s.db.QueryRow("SELECT a.username,a.must_change,a.version,s.created_at,s.expires_at,s.elevated_until FROM sessions s JOIN admin a ON a.id=1 AND a.version=s.version WHERE s.hash=?", digest(token)).Scan(&session.Username, &session.MustChangePassword, &session.Version, &created, &expires, &elevated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return session, ErrSession
 	}
@@ -208,10 +209,59 @@ func (s *Store) Session(token string) (Session, error) {
 		return session, err
 	}
 	session.ExpiresAt = expiration(time.Unix(created, 0), time.Unix(expires, 0), s.cfg.Security.SessionHours)
-	if !time.Now().Before(session.ExpiresAt) {
+	now := time.Now()
+	if !now.Before(session.ExpiresAt) {
 		return Session{}, ErrSession
 	}
+	if elevated > 0 {
+		eu := time.Unix(elevated, 0)
+		if eu.After(session.ExpiresAt) {
+			eu = session.ExpiresAt
+		}
+		if now.Before(eu) {
+			session.ElevatedUntil = eu.UTC()
+		}
+	}
 	return session, nil
+}
+func (s *Store) ElevateSession(token string, d time.Duration) (time.Time, error) {
+	session, err := s.Session(token)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if d <= 0 {
+		d = 10 * time.Minute
+	}
+	now := time.Now()
+	if !now.Before(session.ExpiresAt) {
+		return time.Time{}, ErrSession
+	}
+	until := now.Add(d)
+	if until.After(session.ExpiresAt) {
+		until = session.ExpiresAt
+	}
+	if until.Unix() <= now.Unix() {
+		return time.Time{}, ErrSession
+	}
+	res, err := s.db.Exec(
+		"UPDATE sessions SET elevated_until=? WHERE hash=? AND expires_at>? AND EXISTS (SELECT 1 FROM admin WHERE id=1 AND version=sessions.version)",
+		until.Unix(), digest(token), now.Unix(),
+	)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return time.Time{}, ErrSession
+	}
+	effective := time.Unix(until.Unix(), 0).UTC()
+	if !time.Now().Before(effective) {
+		return time.Time{}, ErrSession
+	}
+	return effective, nil
+}
+func (s *Store) LockSession(token string) error {
+	_, err := s.db.Exec("UPDATE sessions SET elevated_until=0 WHERE hash=?", digest(token))
+	return err
 }
 func (s *Store) Logout(token string) error {
 	_, err := s.db.Exec("DELETE FROM sessions WHERE hash=?", digest(token))

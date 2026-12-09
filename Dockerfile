@@ -1,10 +1,18 @@
 # syntax=docker/dockerfile:1
+FROM node:22-alpine@sha256:6a0bf90f61533d4e81c50cde9fef48e29ee57f96ad8c8fe55b1d2dbeb234cb5f AS ui-build
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY web ./
+RUN npm run build
+
 FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download all
 COPY cmd ./cmd
 COPY internal ./internal
+COPY --from=ui-build /src/internal/ui/dist ./internal/ui/dist
 COPY scripts/licenses ./scripts/licenses
 RUN --mount=type=cache,target=/root/.cache/go-build go run ./scripts/licenses -out /out/licenses
 RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/multiparse ./cmd/multiparse

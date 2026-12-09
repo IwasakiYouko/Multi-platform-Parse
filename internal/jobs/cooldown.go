@@ -113,3 +113,18 @@ func (s *Service) pruneCooldowns() {
 	s.pruneCooldownsLocked(time.Now(), ttl)
 	s.mu.Unlock()
 }
+
+// ClearCooldowns removes all completed cooldown entries immediately while preserving
+// active in-flight duplicate guards. Returns the number of entries cleared.
+func (s *Service) ClearCooldowns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cleared := 0
+	for key, e := range s.cooldowns {
+		if !e.finished.IsZero() {
+			delete(s.cooldowns, key)
+			cleared++
+		}
+	}
+	return cleared
+}

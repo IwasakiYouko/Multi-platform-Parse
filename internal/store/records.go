@@ -150,21 +150,31 @@ func (s *Store) ListTasks(limit int) ([]model.Task, error) {
 }
 
 // Cache metadata is removed by the lease-aware file owner via DeleteCache, not here.
-func (s *Store) PruneRecords(now time.Time) error {
+func (s *Store) PruneRecords(now time.Time) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
+	var prunedTasks int64
 	for _, q := range []string{"DELETE FROM tasks WHERE expires_at<=?", "DELETE FROM sessions WHERE expires_at<=?", "DELETE FROM request_limits WHERE expires_at<=?", "DELETE FROM bans WHERE banned_until<=? AND window_start<=?"} {
 		var args []any
 		args = append(args, now.Unix())
 		if q == "DELETE FROM bans WHERE banned_until<=? AND window_start<=?" {
 			args = append(args, now.Add(-24*time.Hour).Unix())
 		}
-		if _, err = tx.Exec(q, args...); err != nil {
-			return err
+		res, execErr := tx.Exec(q, args...)
+		if execErr != nil {
+			return 0, execErr
+		}
+		if q == "DELETE FROM tasks WHERE expires_at<=?" {
+			if n, _ := res.RowsAffected(); n > 0 {
+				prunedTasks = n
+			}
 		}
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return prunedTasks, nil
 }

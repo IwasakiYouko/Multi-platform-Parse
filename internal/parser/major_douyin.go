@@ -42,6 +42,8 @@ var (
 	majorDouyinPool     []majorDouyinDevice
 	majorDouyinPoolIdx  int
 	majorDouyinPoolInit chan struct{}
+	majorDouyinPoolGen  uint64
+	majorDouyinResetCh  = make(chan struct{})
 )
 
 // majorDouyinFindID extracts the numeric work ID from a Douyin URL path or query.
@@ -340,10 +342,18 @@ func majorDouyinSelectDevice(ctx context.Context, c *http.Client) (majorDouyinDe
 			return dev, false, nil
 		}
 		if waitCh := majorDouyinPoolInit; waitCh != nil {
+			waitGen := majorDouyinPoolGen
+			resetCh := majorDouyinResetCh
 			majorDouyinPoolMu.Unlock()
 			select {
+			case <-resetCh:
+				continue
 			case <-waitCh:
 				majorDouyinPoolMu.Lock()
+				if majorDouyinPoolGen != waitGen {
+					majorDouyinPoolMu.Unlock()
+					continue
+				}
 				if len(majorDouyinPool) > 0 {
 					dev := majorDouyinPool[majorDouyinPoolIdx%len(majorDouyinPool)]
 					majorDouyinPoolIdx = (majorDouyinPoolIdx + 1) % len(majorDouyinPool)
@@ -358,15 +368,28 @@ func majorDouyinSelectDevice(ctx context.Context, c *http.Client) (majorDouyinDe
 		}
 		initCh := make(chan struct{})
 		majorDouyinPoolInit = initCh
+		gen := majorDouyinPoolGen
+		resetCh := majorDouyinResetCh
 		majorDouyinPoolMu.Unlock()
 
 		initCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		doneWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-resetCh:
+				cancel()
+			case <-doneWatch:
+			}
+		}()
 		var registered []majorDouyinDevice
 		var lastErr error
 		for range 4 {
 			dev, err := majorDouyinRegisterDevice(initCtx, c)
 			if err != nil {
 				lastErr = err
+				if initCtx.Err() != nil {
+					break
+				}
 				continue
 			}
 			registered = append(registered, dev)
@@ -374,9 +397,24 @@ func majorDouyinSelectDevice(ctx context.Context, c *http.Client) (majorDouyinDe
 				break
 			}
 		}
+		close(doneWatch)
 		cancel()
 
 		majorDouyinPoolMu.Lock()
+		if majorDouyinPoolInit == initCh {
+			majorDouyinPoolInit = nil
+		}
+		close(initCh)
+		if majorDouyinPoolGen != gen {
+			majorDouyinPoolMu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return majorDouyinDevice{}, false, err
+			}
+			if len(registered) > 0 {
+				return registered[0], false, nil
+			}
+			continue
+		}
 		for _, d := range registered {
 			exists := false
 			for _, existing := range majorDouyinPool {
@@ -389,8 +427,6 @@ func majorDouyinSelectDevice(ctx context.Context, c *http.Client) (majorDouyinDe
 				majorDouyinPool = append(majorDouyinPool, d)
 			}
 		}
-		majorDouyinPoolInit = nil
-		close(initCh)
 		if len(majorDouyinPool) == 0 {
 			majorDouyinPoolMu.Unlock()
 			if err := ctx.Err(); err != nil {
@@ -403,6 +439,19 @@ func majorDouyinSelectDevice(ctx context.Context, c *http.Client) (majorDouyinDe
 		majorDouyinPoolMu.Unlock()
 		return dev, false, nil
 	}
+}
+
+// ResetDouyinDevicePool clears cached virtual mobile devices and invalidates
+// any in-flight registration so new proxy or egress settings take effect immediately.
+func ResetDouyinDevicePool() {
+	majorDouyinPoolMu.Lock()
+	majorDouyinPool = nil
+	majorDouyinPoolIdx = 0
+	majorDouyinPoolGen++
+	majorDouyinPoolInit = nil
+	close(majorDouyinResetCh)
+	majorDouyinResetCh = make(chan struct{})
+	majorDouyinPoolMu.Unlock()
 }
 
 // majorDouyinEvictDevice removes an invalidated mobile device from the pool.

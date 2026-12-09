@@ -75,15 +75,16 @@ func (e *DeliveryError) Is(target error) bool { return target == ErrDeliveryUnce
 
 // Hub accepts one Universal reverse-WebSocket connection per allowed account.
 type Hub struct {
-	config      func() model.Config
-	onEvent     func(model.Event)
-	mu          sync.Mutex
-	auth        model.OneBotConfig
-	closed      bool
-	connections map[string]*connection
-	dedup       map[string]time.Time
-	dedupOrder  []dedupEntry
-	dedupHead   int
+	config         func() model.Config
+	onEvent        func(model.Event)
+	onStatusChange func()
+	mu             sync.Mutex
+	auth           model.OneBotConfig
+	closed         bool
+	connections    map[string]*connection
+	dedup          map[string]time.Time
+	dedupOrder     []dedupEntry
+	dedupHead      int
 }
 
 type dedupEntry struct {
@@ -136,6 +137,21 @@ func New(config func() model.Config, onEvent func(model.Event)) *Hub {
 		h.auth = copyAuth(config().OneBot)
 	}
 	return h
+}
+
+func (h *Hub) SetOnStatusChange(fn func()) {
+	h.mu.Lock()
+	h.onStatusChange = fn
+	h.mu.Unlock()
+}
+
+func (h *Hub) notifyStatusChange() {
+	h.mu.Lock()
+	fn := h.onStatusChange
+	h.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func copyAuth(a model.OneBotConfig) model.OneBotConfig {
@@ -254,6 +270,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	c.started = true
 	c.mu.Unlock()
 	h.mu.Unlock()
+	h.notifyStatusChange()
 	ws.SetReadLimit(maxFrameBytes)
 	if err := ws.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
 		c.shutdown(err)
@@ -634,10 +651,15 @@ func (c *connection) shutdown(cause error) {
 		ws.Close()
 	}
 	c.hub.mu.Lock()
+	removed := false
 	if c.hub.connections[c.selfID] == c {
 		delete(c.hub.connections, c.selfID)
+		removed = true
 	}
 	c.hub.mu.Unlock()
+	if removed {
+		c.hub.notifyStatusChange()
+	}
 }
 
 func (c *connection) eventLoop() {
@@ -686,7 +708,8 @@ func (h *Hub) Status() []model.BotStatus {
 
 // Reconfigure revokes existing and in-flight connections immediately when their
 // token changes or their account is removed. Unrelated settings do not reconnect.
-func (h *Hub) Reconfigure(old, next model.Config) {
+// It returns the number of connections disconnected.
+func (h *Hub) Reconfigure(old, next model.Config) int {
 	h.mu.Lock()
 	h.auth = copyAuth(next.OneBot)
 	var revoked []*connection
@@ -700,6 +723,10 @@ func (h *Hub) Reconfigure(old, next model.Config) {
 	for _, c := range revoked {
 		c.shutdown(errors.New("OneBot credentials or account permission revoked"))
 	}
+	if len(revoked) > 0 {
+		h.notifyStatusChange()
+	}
+	return len(revoked)
 }
 
 // Close disconnects all accounts and completes every pending request. An event

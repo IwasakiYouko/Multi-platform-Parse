@@ -21,19 +21,25 @@ import (
 )
 
 type Hooks struct {
-	Status        func() any
-	PrepareConfig func(old, new model.Config) (apply func(), discard func(), err error)
-	ConfigChanged func(old, new model.Config)
-	ClearCache    func(all bool) error
-	DeleteCache   func(key string) error
-	TestProxy     func(context.Context, string) error
-	Submit        func(context.Context, string) (string, error)
-	Preview       func(context.Context, string) (*model.ParseResult, error)
+	Status              func() any
+	ListenAddr          func() string
+	PrepareConfig       func(old, new model.Config) (apply func(), discard func(), err error)
+	ConfigChanged       func(old, new model.Config)
+	ConfigChangedReport func(old, new model.Config) []string
+	ClearCache          func(all bool) error
+	DeleteCache         func(key string) error
+	TestProxy           func(context.Context, string) error
+	TestProxyWithConfig func(context.Context, model.Config, string) error
+	ReloadTLS           func() (any, error)
+	ClearCooldowns      func() int
+	Submit              func(context.Context, string) (string, error)
+	Preview             func(context.Context, string) (*model.ParseResult, error)
 }
 
 type Server struct {
 	st            *store.Store
 	hooks         Hooks
+	broker        *eventBroker
 	changeMu      sync.RWMutex
 	passwordSlots chan struct{}
 }
@@ -45,11 +51,16 @@ func New(st *store.Store, h Hooks) (*Server, error) {
 	if err := store.ValidateConfig(st.Config()); err != nil {
 		return nil, err
 	}
-	return &Server{st: st, hooks: h, passwordSlots: make(chan struct{}, 2)}, nil
+	return &Server{st: st, hooks: h, broker: newEventBroker(), passwordSlots: make(chan struct{}, 2)}, nil
 }
 
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serve) }
-func (s *Server) Close() error          { return nil }
+func (s *Server) Close() error {
+	if s.broker != nil {
+		s.broker.Close()
+	}
+	return nil
+}
 
 func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -220,6 +231,7 @@ func (s *Server) reauth(w http.ResponseWriter, r *http.Request, a store.Session,
 			failure(w, 503, "安全存储不可用")
 			return false
 		}
+		s.PublishEvent("ban.changed", nil)
 		failure(w, 403, "当前密码错误，请重新认证")
 		return false
 	}
@@ -306,7 +318,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method != "GET" && !s.limit(w, "mutation:"+token, 60, time.Minute) {
+	if r.Method != "GET" && !s.limit(w, "mutation:"+token, 120, time.Minute) {
 		return
 	}
 	s.api(w, r, session, token)
@@ -353,6 +365,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, ip string) {
 			failure(w, 503, "安全存储不可用")
 			return
 		}
+		s.PublishEvent("ban.changed", nil)
 		failure(w, 401, "用户名或密码错误")
 		return
 	}
@@ -367,5 +380,5 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, ip string) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: "multiparse_session", Value: token, Path: "/", HttpOnly: true, Secure: effectiveHTTPS(r, s.st.Config()), SameSite: http.SameSiteStrictMode, Expires: session.ExpiresAt})
-	reply(w, 200, map[string]any{"username": a.Username, "must_change_password": a.MustChangePassword, "csrf_token": csrf(token)})
+	reply(w, 200, mePayload(store.Session{Account: a, ExpiresAt: session.ExpiresAt}, token, ip))
 }

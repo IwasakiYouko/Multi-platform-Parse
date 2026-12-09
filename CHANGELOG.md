@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2.3.0
+
+- **管理后台全面重构（Vite + React + TypeScript）**：
+  - 将原 3086 行单体脚本重构为模块化 React 19 + TypeScript 控制台（`web/`），由多阶段构建编译嵌入 `internal/ui/dist/`（单容器 Alpine 运行镜像仍不含 Node.js），保持严格 `Content-Security-Policy`（`script-src 'self'`，零内联脚本与零 `eval`）及明暗主题高密度排版。
+  - 引入 **SSE 实时推送通道（`GET /api/events`）** 取代 8 秒全量轮询，任务流转、在线机器人、缓存占用、Cookie 告警、封禁列表与多标签页配置变更均实时增量同步，彻底消除输入搜索框/中文 IME 被打断与滚动位置丢失问题。
+  - 新增后端单一事实源渲染接口 **`POST /api/template/render`**，模板编辑器实时 QQ NT 预览与直链净化对比直接调用 Go `policy` 引擎，消除前后端规则漂移。
+- **全链路「参数修改即时生效」热更新引擎**：
+  - 新增领域化增量更新接口（`PATCH /api/config/{policy|media|cache|proxy|onebot|security|server}`、`PATCH /api/config/platforms/{id}`、`POST /api/config/platforms/bulk`），搭配串行化即时提交队列、控件级 `生效中 / ✓ 已生效` 反馈、顶栏实时生效回执及 `X-Config-Revision` 乐观并发防覆盖。
+  - 引入 **10 分钟 Sudo 短期安全提权（`POST /api/auth/elevate` / `POST /api/auth/lock`）**：验证一次管理员密码后，10 分钟内连续修改多平台 Cookie、代理地址、OneBot 凭据与安全策略均可免重复弹窗直接即时生效，支持随时手动锁定。
+  - 新增 **加密配置快照历史与一键回滚（`GET /api/config/history` / `POST /api/config/rollback/{revision}`）**，保留最近 25 次 AES-GCM 加密快照。
+  - 修复全部 8 处运行时热更新断点：移除任务队列旧配置快照（排队与重试实时读取最新配置）；`media.Manager` 接入实时并发配置并新增 `Reconfigure()`，调高下载/转码并发立即唤醒阻塞任务；调低 `max_disk_bytes` 自动按最旧优先（LRU）淘汰多余未租用缓存；更新平台 Cookie 自动失效该平台旧缓存并在 `parserCacheKey` 中隔离 Cookie 指纹与 `oversize_mode`；切换代理/海外分流自动重置抖音虚拟设备池；新增 `POST /api/system/tls/reload` 支持 TLS 证书原地热重载、`POST /api/cooldowns/clear` 清空冷却记录、候选代理参数直测，以及 `admin_networks` 防自锁预检。
+
 ## 2.2.0
 
 - **24 平台零追踪标准直链深度净化**：
