@@ -9,17 +9,50 @@ export const SudoModal: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (sudoPrompt.open) {
+    if (sudoPrompt.open && !wasOpenRef.current) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      wasOpenRef.current = true;
       setPassword('');
       setShowPwd(false);
       setError('');
       window.setTimeout(() => inputRef.current?.focus(), 20);
+    } else if (!sudoPrompt.open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (opener && opener.isConnected) {
+        window.requestAnimationFrame(() => opener.focus());
+      }
     }
   }, [sudoPrompt.open]);
 
   if (!sudoPrompt.open) return null;
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab' || !cardRef.current) return;
+    const focusables = Array.from(
+      cardRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey) {
+      if (document.activeElement === first || !cardRef.current.contains(document.activeElement)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !cardRef.current.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,8 +74,9 @@ export const SudoModal: React.FC = () => {
       onClick={(e) => {
         if (e.target === e.currentTarget) cancelSudoPrompt();
       }}
+      onKeyDown={handleKeyDown}
     >
-      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="sudo-modal-title">
+      <div ref={cardRef} className="modal-card" role="dialog" aria-modal="true" aria-labelledby="sudo-modal-title">
         <div className="row-gap-sm">
           <ShieldCheck size={20} color="var(--primary)" />
           <h3 id="sudo-modal-title">{sudoPrompt.title}</h3>
@@ -61,7 +95,13 @@ export const SudoModal: React.FC = () => {
               onChange={(e) => setPassword(e.target.value)}
               placeholder="请输入当前管理员密码"
             />
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowPwd((v) => !v)}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowPwd((v) => !v)}
+              aria-label={showPwd ? '隐藏管理员密码' : '显示管理员密码'}
+              title={showPwd ? '隐藏管理员密码' : '显示管理员密码'}
+            >
               {showPwd ? <EyeOff size={14} /> : <Eye size={14} />}
             </button>
           </div>

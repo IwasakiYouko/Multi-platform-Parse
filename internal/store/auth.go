@@ -232,18 +232,32 @@ func (s *Store) ElevateSession(token string, d time.Duration) (time.Time, error)
 	if d <= 0 {
 		d = 10 * time.Minute
 	}
-	until := time.Now().Add(d)
+	now := time.Now()
+	if !now.Before(session.ExpiresAt) {
+		return time.Time{}, ErrSession
+	}
+	until := now.Add(d)
 	if until.After(session.ExpiresAt) {
 		until = session.ExpiresAt
 	}
-	res, err := s.db.Exec("UPDATE sessions SET elevated_until=? WHERE hash=?", until.Unix(), digest(token))
+	if until.Unix() <= now.Unix() {
+		return time.Time{}, ErrSession
+	}
+	res, err := s.db.Exec(
+		"UPDATE sessions SET elevated_until=? WHERE hash=? AND expires_at>? AND EXISTS (SELECT 1 FROM admin WHERE id=1 AND version=sessions.version)",
+		until.Unix(), digest(token), now.Unix(),
+	)
 	if err != nil {
 		return time.Time{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return time.Time{}, ErrSession
 	}
-	return until.UTC(), nil
+	effective := time.Unix(until.Unix(), 0).UTC()
+	if !time.Now().Before(effective) {
+		return time.Time{}, ErrSession
+	}
+	return effective, nil
 }
 func (s *Store) LockSession(token string) error {
 	_, err := s.db.Exec("UPDATE sessions SET elevated_until=0 WHERE hash=?", digest(token))

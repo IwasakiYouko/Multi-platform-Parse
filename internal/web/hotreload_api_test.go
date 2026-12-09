@@ -243,4 +243,17 @@ func TestSingleSourceTemplateRenderAndSSEStream(t *testing.T) {
 	if err != nil || !strings.Contains(line2, "event: status.patch") {
 		t.Fatalf("expected status.patch event, got %q err=%v", line2, err)
 	}
+	dataLine, err := reader.ReadString('\n')
+	if err != nil || !strings.HasPrefix(dataLine, "data: ") {
+		t.Fatalf("expected status.patch data line, got %q err=%v", dataLine, err)
+	}
+	var payload struct {
+		ActiveTasks int `json:"active_tasks"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(strings.TrimSpace(dataLine), "data: ")), &payload); err != nil {
+		t.Fatalf("failed to decode status.patch data: %v", err)
+	}
+	if payload.ActiveTasks != 1 {
+		t.Fatalf("expected active_tasks=1 in SSE payload, got %+v", payload)
+	}
 }

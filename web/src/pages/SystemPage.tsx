@@ -10,6 +10,7 @@ import { formatTime } from '../utils/format';
 export const SystemPage: React.FC = () => {
   const {
     config,
+    revision,
     me,
     bans,
     patchSection,
@@ -26,6 +27,7 @@ export const SystemPage: React.FC = () => {
 
   // Tier 3 Network/TLS form uses atomic apply to prevent half-typed port/CIDR lockouts.
   const [srvDraft, setSrvDraft] = useState<ServerConfig | null>(config?.server || null);
+  const [srvRemoteChanged, setSrvRemoteChanged] = useState(false);
   const [forceLockout, setForceLockout] = useState(false);
   const [applyingServer, setApplyingServer] = useState(false);
   const [redirectHint, setRedirectHint] = useState('');
@@ -41,17 +43,32 @@ export const SystemPage: React.FC = () => {
   const [accBusy, setAccBusy] = useState(false);
 
   const importRef = useRef<HTMLInputElement>(null);
+  const lastSyncedServerKeyRef = useRef<string>(config ? JSON.stringify(config.server) : '');
+  const srvDraftRef = useRef<ServerConfig | null>(srvDraft);
+  srvDraftRef.current = srvDraft;
+
+  const serverValueKey = config ? JSON.stringify(config.server) : '';
 
   useEffect(() => {
-    if (config) {
-      setSrvDraft({
-        ...config.server,
-        trusted_proxies: [...(config.server.trusted_proxies || [])],
-        admin_networks: [...(config.server.admin_networks || [])],
-      });
-      setForceLockout(false);
+    if (!config || !serverValueKey) return;
+    if (serverValueKey === lastSyncedServerKeyRef.current && srvDraftRef.current !== null) {
+      return;
     }
-  }, [config?.server]);
+    const isDirty =
+      srvDraftRef.current !== null && JSON.stringify(srvDraftRef.current) !== lastSyncedServerKeyRef.current;
+    if (isDirty) {
+      setSrvRemoteChanged(true);
+      return;
+    }
+    setSrvDraft({
+      ...config.server,
+      trusted_proxies: [...(config.server.trusted_proxies || [])],
+      admin_networks: [...(config.server.admin_networks || [])],
+    });
+    setForceLockout(false);
+    setSrvRemoteChanged(false);
+    lastSyncedServerKeyRef.current = serverValueKey;
+  }, [serverValueKey]);
 
   if (!config || !srvDraft) return null;
 
@@ -65,6 +82,15 @@ export const SystemPage: React.FC = () => {
         force: forceLockout,
       });
       if (res) {
+        const appliedServer = res.config.server;
+        lastSyncedServerKeyRef.current = JSON.stringify(appliedServer);
+        setSrvDraft({
+          ...appliedServer,
+          trusted_proxies: [...(appliedServer.trusted_proxies || [])],
+          admin_networks: [...(appliedServer.admin_networks || [])],
+        });
+        setForceLockout(false);
+        setSrvRemoteChanged(false);
         if (res.redirect_url) {
           setRedirectHint(res.redirect_url);
           toast('网络入口已热切换，请前往新地址继续访问', 'warn');
@@ -129,6 +155,7 @@ export const SystemPage: React.FC = () => {
     try {
       const raw = JSON.parse(await file.text()) as Partial<Config>;
       if (!raw || typeof raw !== 'object') throw new Error('JSON 格式无效');
+      const baseRevision = revision;
       const merged: Config = JSON.parse(JSON.stringify(config));
       if (raw.server) Object.assign(merged.server, raw.server);
       if (raw.onebot) {
@@ -148,9 +175,14 @@ export const SystemPage: React.FC = () => {
           merged.platforms[id] = { ...dst, ...src, cookie: nextCookie };
         }
       }
-      const res = await putFullConfig(merged, false);
+      const res = await putFullConfig(merged, false, baseRevision);
       if (res) {
-        toast('配置 JSON 已安全导入并立即生效（未改动的密钥与 Cookie 已自动保留）', 'success');
+        if (res.redirect_url) {
+          setRedirectHint(res.redirect_url);
+          toast('配置已导入且监听入口已切换，请前往新地址继续访问', 'warn');
+        } else {
+          toast('配置 JSON 已安全导入并立即生效（未改动的密钥与 Cookie 已自动保留）', 'success');
+        }
       }
     } catch (err) {
       toast(`导入失败：${err instanceof Error ? err.message : '未知错误'}`, 'error');
@@ -177,6 +209,20 @@ export const SystemPage: React.FC = () => {
         </div>
       </div>
 
+      {redirectHint ? (
+        <div className="alert alert-warn row-between" style={{ marginBottom: 14 }}>
+          <span>
+            新入口已热生效：
+            <a href={redirectHint} className="qq-link mono" style={{ marginLeft: 6 }}>
+              {redirectHint}
+            </a>
+          </span>
+          <a href={redirectHint} className="btn btn-primary btn-xs">
+            前往新入口
+          </a>
+        </div>
+      ) : null}
+
       {tab === 'server' ? (
         <div className="stack-md">
           <div className="alert alert-info">
@@ -187,17 +233,25 @@ export const SystemPage: React.FC = () => {
             </div>
           </div>
 
-          {redirectHint ? (
+          {srvRemoteChanged ? (
             <div className="alert alert-warn row-between">
-              <span>
-                新入口已热生效：
-                <a href={redirectHint} className="qq-link mono" style={{ marginLeft: 6 }}>
-                  {redirectHint}
-                </a>
-              </span>
-              <a href={redirectHint} className="btn btn-primary btn-xs">
-                前往新入口
-              </a>
+              <span>检测到其他会话已更新网络监听/TLS 配置，当前表单保留您的未提交草稿。</span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => {
+                  setSrvDraft({
+                    ...config.server,
+                    trusted_proxies: [...(config.server.trusted_proxies || [])],
+                    admin_networks: [...(config.server.admin_networks || [])],
+                  });
+                  setForceLockout(false);
+                  setSrvRemoteChanged(false);
+                  lastSyncedServerKeyRef.current = JSON.stringify(config.server);
+                }}
+              >
+                加载最新配置
+              </button>
             </div>
           ) : null}
 
@@ -446,7 +500,13 @@ export const SystemPage: React.FC = () => {
                     value={accCurPwd}
                     onChange={(e) => setAccCurPwd(e.target.value)}
                   />
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowCur((v) => !v)}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setShowCur((v) => !v)}
+                    aria-label={showCur ? '隐藏当前密码' : '显示当前密码'}
+                    title={showCur ? '隐藏当前密码' : '显示当前密码'}
+                  >
                     {showCur ? <EyeOff size={14} /> : <Eye size={14} />}
                   </button>
                 </div>
@@ -463,7 +523,13 @@ export const SystemPage: React.FC = () => {
                     value={accNewPwd}
                     onChange={(e) => setAccNewPwd(e.target.value)}
                   />
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowNew((v) => !v)}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setShowNew((v) => !v)}
+                    aria-label={showNew ? '隐藏新密码' : '显示新密码'}
+                    title={showNew ? '隐藏新密码' : '显示新密码'}
+                  >
                     {showNew ? <EyeOff size={14} /> : <Eye size={14} />}
                   </button>
                 </div>

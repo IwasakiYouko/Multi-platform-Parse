@@ -19,15 +19,21 @@ export const MediaProxyPage: React.FC = () => {
 
   const [proxyUrlDraft, setProxyUrlDraft] = useState(config?.proxy.url || '');
   const [extUrlDraft, setExtUrlDraft] = useState(config?.server.external_url || '');
+  const [extRedirectHint, setExtRedirectHint] = useState('');
   const [testPlatform, setTestPlatform] = useState('youtube');
   const [testing, setTesting] = useState(false);
 
   useEffect(() => {
     if (config) {
       setProxyUrlDraft(config.proxy.url || '');
+    }
+  }, [config?.proxy.url]);
+
+  useEffect(() => {
+    if (config) {
       setExtUrlDraft(config.server.external_url || '');
     }
-  }, [config?.proxy.url, config?.server.external_url]);
+  }, [config?.server.external_url]);
 
   if (!config) return null;
   const m = config.media;
@@ -45,8 +51,16 @@ export const MediaProxyPage: React.FC = () => {
   };
 
   const handleApplyExternalUrl = async () => {
-    const res = await patchSection('server', { external_url: extUrlDraft.trim() }, 'server.external_url');
-    if (res && m.transport !== 'http' && extUrlDraft.trim()) {
+    setExtRedirectHint('');
+    const nextUrl = extUrlDraft.trim();
+    const res = await patchSection('server', { external_url: nextUrl }, 'server.external_url');
+    if (!res) return;
+    if (res.redirect_url) {
+      setExtRedirectHint(res.redirect_url);
+      toast('对外访问地址已更新，请前往新控制台地址继续后续配置', 'warn');
+      return;
+    }
+    if (m.transport !== 'http' && nextUrl) {
       toast('对外访问地址已更新，现在可将媒体传输切换为 HTTP', 'info');
     }
   };
@@ -69,14 +83,17 @@ export const MediaProxyPage: React.FC = () => {
 
   const handleTestProxy = async () => {
     setTesting(true);
+    const candidateUrl = proxyUrlDraft.trim();
+    const testingCandidate = candidateUrl !== '' && (proxyUrlDirty || p.mode === 'direct');
+    const body: Record<string, unknown> = { platform: testPlatform };
+    if (testingCandidate) {
+      body.mode = p.mode === 'direct' ? 'all' : p.mode;
+      body.url = candidateUrl;
+    }
     const exec = async () =>
       apiRequest<{ ok: boolean }>('/api/proxy/test', {
         method: 'POST',
-        body: {
-          platform: testPlatform,
-          mode: p.mode,
-          url: proxyUrlDraft.trim(),
-        },
+        body,
       });
     try {
       try {
@@ -90,7 +107,12 @@ export const MediaProxyPage: React.FC = () => {
           throw err;
         }
       }
-      toast(`${platformName(testPlatform)} 连通性测试通过`, 'success');
+      toast(
+        testingCandidate
+          ? `${platformName(testPlatform)} 候选代理连通性测试通过`
+          : `${platformName(testPlatform)} 当前路由连通性测试通过`,
+        'success',
+      );
     } catch (err) {
       toast(`连通性测试失败：${err instanceof Error ? err.message : '网络异常'}`, 'error');
     } finally {
@@ -239,6 +261,19 @@ export const MediaProxyPage: React.FC = () => {
           <span className="field-hint">
             使用 <code>http</code> 媒体传输时供 NapCat 拉取短期签名媒体文件；注意修改对外域名可能改变浏览器同源校验地址。
           </span>
+          {extRedirectHint ? (
+            <div className="alert alert-warn row-between" style={{ marginTop: 6 }}>
+              <span>
+                外部入口已切换，请从新地址打开控制台后再修改传输方式：
+                <a href={extRedirectHint} className="qq-link mono" style={{ marginLeft: 6 }}>
+                  {extRedirectHint}
+                </a>
+              </span>
+              <a href={extRedirectHint} className="btn btn-primary btn-xs">
+                前往新地址
+              </a>
+            </div>
+          ) : null}
         </div>
       </section>
 

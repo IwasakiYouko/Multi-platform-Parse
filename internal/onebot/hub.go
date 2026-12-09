@@ -708,7 +708,8 @@ func (h *Hub) Status() []model.BotStatus {
 
 // Reconfigure revokes existing and in-flight connections immediately when their
 // token changes or their account is removed. Unrelated settings do not reconnect.
-func (h *Hub) Reconfigure(old, next model.Config) {
+// It returns the number of connections disconnected.
+func (h *Hub) Reconfigure(old, next model.Config) int {
 	h.mu.Lock()
 	h.auth = copyAuth(next.OneBot)
 	var revoked []*connection
@@ -725,6 +726,7 @@ func (h *Hub) Reconfigure(old, next model.Config) {
 	if len(revoked) > 0 {
 		h.notifyStatusChange()
 	}
+	return len(revoked)
 }
 
 // Close disconnects all accounts and completes every pending request. An event

@@ -31,9 +31,13 @@ export const PlatformsPage: React.FC = () => {
   const tplRef = useRef<HTMLTextAreaElement>(null);
   const tplTimerRef = useRef<number | null>(null);
   const previewSeqRef = useRef(0);
+  const tplDirtyRef = useRef(false);
+  const tplEditSeqRef = useRef(0);
+  const tplDraftRef = useRef(tplDraft);
+  tplDraftRef.current = tplDraft;
 
   useEffect(() => {
-    if (config) {
+    if (config && !tplDirtyRef.current) {
       setTplDraft(config.media.message_template || DEFAULT_TEMPLATE);
     }
   }, [config?.media.message_template]);
@@ -96,20 +100,32 @@ export const PlatformsPage: React.FC = () => {
   if (!config) return null;
   const media = config.media;
 
-  const commitGlobalTemplate = (val: string) => {
+  const commitGlobalTemplate = async (val: string, editSeq?: number) => {
     if (tplTimerRef.current) {
       window.clearTimeout(tplTimerRef.current);
       tplTimerRef.current = null;
     }
-    if (!val.trim() || val === config.media.message_template) return;
-    void patchSection('media', { message_template: val }, 'media.message_template');
+    const seq = editSeq ?? tplEditSeqRef.current;
+    if (!val.trim()) return;
+    if (val === config.media.message_template) {
+      if (seq === tplEditSeqRef.current) {
+        tplDirtyRef.current = false;
+      }
+      return;
+    }
+    const res = await patchSection('media', { message_template: val }, 'media.message_template');
+    if (res && seq === tplEditSeqRef.current) {
+      tplDirtyRef.current = false;
+    }
   };
 
   const handleGlobalTplChange = (val: string) => {
+    tplDirtyRef.current = true;
+    const seq = ++tplEditSeqRef.current;
     setTplDraft(val);
     if (tplTimerRef.current) window.clearTimeout(tplTimerRef.current);
     if (val.trim()) {
-      tplTimerRef.current = window.setTimeout(() => commitGlobalTemplate(val), 650);
+      tplTimerRef.current = window.setTimeout(() => void commitGlobalTemplate(val, seq), 650);
     }
   };
 
@@ -146,8 +162,20 @@ export const PlatformsPage: React.FC = () => {
                 type="button"
                 className="btn btn-secondary btn-xs"
                 onClick={() => {
+                  if (tplTimerRef.current) {
+                    window.clearTimeout(tplTimerRef.current);
+                    tplTimerRef.current = null;
+                  }
+                  tplDirtyRef.current = true;
+                  const seq = ++tplEditSeqRef.current;
                   setTplDraft(pr.value);
-                  void patchSection('media', { message_template: pr.value, show_info: true }, 'media.message_template');
+                  void patchSection('media', { message_template: pr.value, show_info: true }, 'media.message_template').then(
+                    (res) => {
+                      if (res && seq === tplEditSeqRef.current) {
+                        tplDirtyRef.current = false;
+                      }
+                    },
+                  );
                 }}
               >
                 {pr.name}
@@ -232,7 +260,7 @@ export const PlatformsPage: React.FC = () => {
                 rows={5}
                 value={tplDraft}
                 onChange={(e) => handleGlobalTplChange(e.target.value)}
-                onBlur={() => commitGlobalTemplate(tplDraft)}
+                onBlur={() => void commitGlobalTemplate(tplDraftRef.current)}
                 placeholder="输入全局默认消息模板，每行一个变量或自定义文字"
               />
             </div>
@@ -250,7 +278,7 @@ export const PlatformsPage: React.FC = () => {
             platformLabel="小红书"
             authorLabel={preview?.sample_author || '科技速递君'}
             fullTextForward={preview?.full_text_forward}
-            forwardChunks={preview?.forward_text_chunks}
+            forwardChunks={preview?.forward_text_chunks ?? []}
           />
         </div>
       </section>

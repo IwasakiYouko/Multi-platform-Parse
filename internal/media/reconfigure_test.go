@@ -17,9 +17,19 @@ func TestManagerReconfigureWakesTranscodeSlotWaiter(t *testing.T) {
 	var mu sync.RWMutex
 	cfg := model.DefaultConfig()
 	cfg.Media.TranscodeConcurrency = 1
+	reads := 0
+	secondSawOldLimit := make(chan struct{})
 	m.SetConfigFunc(func() model.Config {
 		mu.RLock()
 		defer mu.RUnlock()
+		reads++
+		if reads == 2 && cfg.Media.TranscodeConcurrency == 1 {
+			select {
+			case <-secondSawOldLimit:
+			default:
+				close(secondSawOldLimit)
+			}
+		}
 		return cfg
 	})
 
@@ -40,7 +50,13 @@ func TestManagerReconfigureWakesTranscodeSlotWaiter(t *testing.T) {
 		acquired2 <- rel
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-secondSawOldLimit:
+	case e := <-errCh:
+		t.Fatal(e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second transcode to read old limit")
+	}
 	select {
 	case <-acquired2:
 		t.Fatal("second transcode acquired before concurrency increase")

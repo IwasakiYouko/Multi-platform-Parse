@@ -33,8 +33,9 @@ export function formatElapsed(startIso?: string, endIso?: string): string {
   if (Number.isNaN(a) || Number.isNaN(b) || b < a) return '';
   const sec = (b - a) / 1000;
   if (sec < 0.05) return '';
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  return `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`;
+  if (sec < 59.95) return `${sec.toFixed(1)}s`;
+  const totalSec = Math.round(sec);
+  return `${Math.floor(totalSec / 60)}m${totalSec % 60}s`;
 }
 
 export function formatShortDuration(seconds?: number): string {

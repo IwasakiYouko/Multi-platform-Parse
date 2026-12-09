@@ -147,18 +147,26 @@ func Open(dataDir string) (*Store, error) {
 		if maxRev.Valid && maxRev.Int64 > 0 {
 			s.revision = maxRev.Int64
 		} else {
-			if seedPlain, se := json.Marshal(s.cfg); se == nil {
-				if seedEnc, ee := s.encrypt(seedPlain); ee == nil {
-					if res, ie := db.Exec("INSERT INTO config_history(created_at,actor,summary,payload) VALUES(?,?,?,?)", time.Now().Unix(), "system", "历史配置基线", seedEnc); ie == nil {
-						if id, le := res.LastInsertId(); le == nil && id > 0 {
-							s.revision = id
-						}
-					}
+			seedPlain, se := json.Marshal(s.cfg)
+			if se != nil {
+				return fail(fmt.Errorf("marshal baseline configuration: %w", se))
+			}
+			seedEnc, ee := s.encrypt(seedPlain)
+			if ee != nil {
+				return fail(fmt.Errorf("encrypt baseline configuration: %w", ee))
+			}
+			res, ie := db.Exec("INSERT INTO config_history(created_at,actor,summary,payload) VALUES(?,?,?,?)", time.Now().Unix(), "system", "历史配置基线", seedEnc)
+			if ie != nil {
+				return fail(fmt.Errorf("insert baseline configuration: %w", ie))
+			}
+			id, le := res.LastInsertId()
+			if le != nil || id <= 0 {
+				if le == nil {
+					le = errors.New("invalid baseline configuration revision")
 				}
+				return fail(le)
 			}
-			if s.revision == 0 {
-				s.revision = 1
-			}
+			s.revision = id
 		}
 	}
 	if err = s.bootstrapAdmin(); err != nil {
@@ -223,6 +231,11 @@ func clone(c model.Config) model.Config {
 	return d
 }
 func (s *Store) Config() model.Config { s.mu.RLock(); defer s.mu.RUnlock(); return clone(s.cfg) }
+func (s *Store) MediaLimits() (downloadConcurrency, transcodeConcurrency int, maxDiskBytes int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.Media.Concurrency, s.cfg.Media.TranscodeConcurrency, s.cfg.Media.MaxDiskBytes
+}
 func (s *Store) ConfigWithRevision() (model.Config, int64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

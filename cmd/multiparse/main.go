@@ -183,19 +183,22 @@ func run() error {
 				"cache_dir":       absCache,
 			}
 		},
-		PrepareConfig: func(old, new model.Config) (func(), func(), error) { return runtime.Prepare(old.Server, new.Server) },
+		ListenAddr:          func() string { return runtime.State().Listen },
+		PrepareConfig:       func(old, new model.Config) (func(), func(), error) { return runtime.Prepare(old.Server, new.Server) },
 		ConfigChangedReport: func(old, new model.Config) []string {
 			var effects []string
 			if old.Server.Listen != new.Server.Listen || old.Server.Port != new.Server.Port || old.Server.TLS != new.Server.TLS {
-				revoked := old
-				revoked.OneBot.Token = "revoked:" + old.OneBot.Token
-				hub.Reconfigure(revoked, new)
-				effects = append(effects, "已热切换服务监听/TLS 配置并通知 OneBot 客户端重连")
-			} else {
-				hub.Reconfigure(old, new)
-				if old.OneBot.Token != new.OneBot.Token {
-					effects = append(effects, "已更新 OneBot Token 并立即断开旧连接")
+				effects = append(effects, "已热切换服务监听/TLS 配置")
+			}
+			revoked := hub.Reconfigure(old, new)
+			if old.OneBot.Token != new.OneBot.Token {
+				if revoked > 0 {
+					effects = append(effects, fmt.Sprintf("已更新 OneBot Token 并断开 %d 个旧连接", revoked))
+				} else {
+					effects = append(effects, "已更新 OneBot Token")
 				}
+			} else if revoked > 0 {
+				effects = append(effects, fmt.Sprintf("已按最新账号权限断开 %d 个 OneBot 连接", revoked))
 			}
 			effects = append(effects, service.ReconfigureWithReport(old, new)...)
 			return effects
@@ -254,6 +257,9 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	<-ctx.Done()
+	// Close the SSE broker before draining the HTTP server so active /api/events
+	// streams terminate promptly instead of holding Shutdown until the deadline.
+	admin.Close()
 	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return runtime.Close(shutdown)

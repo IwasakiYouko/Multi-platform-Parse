@@ -37,10 +37,16 @@ func (s *Server) isElevated(a store.Session) bool {
 	return !a.ElevatedUntil.IsZero() && time.Now().Before(a.ElevatedUntil)
 }
 
-// requireElevation permits a sensitive operation if the session holds an active
-// short-term Sudo elevation OR if the caller supplied a valid current password.
-func (s *Server) requireElevation(w http.ResponseWriter, r *http.Request, a store.Session, inlinePassword string) bool {
-	if inlinePassword == "" && s.isElevated(a) {
+// requireElevation permits a sensitive operation if the live stored session holds
+// an active short-term Sudo elevation OR if the caller supplied a valid current password.
+// Re-loading the session ensures an intervening /api/auth/lock or logout is never bypassed.
+func (s *Server) requireElevation(w http.ResponseWriter, r *http.Request, token, inlinePassword string) bool {
+	fresh, err := s.st.Session(token)
+	if err != nil {
+		failure(w, http.StatusUnauthorized, "请重新登录")
+		return false
+	}
+	if inlinePassword == "" && s.isElevated(fresh) {
 		return true
 	}
 	pwd := inlinePassword
@@ -54,7 +60,7 @@ func (s *Server) requireElevation(w http.ResponseWriter, r *http.Request, a stor
 		})
 		return false
 	}
-	return s.reauth(w, r, a, pwd)
+	return s.reauth(w, r, fresh, pwd)
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, a store.Session, token string) {
@@ -121,7 +127,15 @@ func (s *Server) handleElevate(w http.ResponseWriter, r *http.Request, a store.S
 	}
 	until, err := s.st.ElevateSession(token, elevationWindow)
 	if err != nil {
+		if errors.Is(err, store.ErrSession) {
+			failure(w, http.StatusUnauthorized, "会话已过期，请重新登录")
+			return
+		}
 		failure(w, http.StatusInternalServerError, "无法创建临时安全提权状态")
+		return
+	}
+	if !time.Now().Before(until) {
+		failure(w, http.StatusUnauthorized, "会话已过期，请重新登录")
 		return
 	}
 	remaining := int(time.Until(until).Seconds())

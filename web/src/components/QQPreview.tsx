@@ -41,7 +41,7 @@ interface QQPreviewProps {
   platformLabel: string;
   authorLabel?: string;
   fullTextForward?: boolean;
-  forwardChunks?: string[];
+  forwardChunks?: string[] | null;
   mediaList?: PreviewMediaItem[];
 }
 
@@ -60,6 +60,8 @@ export const QQPreview: React.FC<QQPreviewProps> = ({
   forwardChunks = [],
   mediaList = [],
 }) => {
+  const safeChunks = Array.isArray(forwardChunks) ? forwardChunks : [];
+  const safeMediaList = Array.isArray(mediaList) ? mediaList : [];
   const sender = authorLabel ? `${platformLabel} · ${authorLabel}` : platformLabel;
 
   const renderMessage2 = () => {
@@ -79,19 +81,19 @@ export const QQPreview: React.FC<QQPreviewProps> = ({
               🎬 [高清无水印直出视频 · 群内点击直接播放]
             </div>
           </QQRow>
-          {fullTextForward && forwardChunks.length > 0 ? renderForwardCard('消息 2 · 长文合并转发阅读卡', forwardChunks, []) : null}
+          {fullTextForward && safeChunks.length > 0 ? renderForwardCard('消息 2 · 长文合并转发阅读卡', safeChunks, []) : null}
         </>
       );
     }
     if (message2Mode === 'text_forward') {
       const chunks =
-        forwardChunks.length > 0
-          ? forwardChunks
+        safeChunks.length > 0
+          ? safeChunks
           : ['[完整长文第 1 节：保留原始段落排版]', '[完整长文第 2 节：零折叠完整阅读]'];
       return renderForwardCard('消息 2 · 长文合并转发阅读卡', chunks, []);
     }
     if (message2Mode === 'merged_forward') {
-      return renderForwardCard('消息 2 · 合并转发卡片', forwardChunks, mediaList, Math.max(1, visualItems || 2));
+      return renderForwardCard('消息 2 · 合并转发卡片', safeChunks, safeMediaList, Math.max(1, visualItems || 2));
     }
     return (
       <QQRow>
@@ -109,11 +111,34 @@ export const QQPreview: React.FC<QQPreviewProps> = ({
     items: PreviewMediaItem[],
     fallbackMediaCount = 0,
   ) => {
-    const textNodeCount = chunks.length > 0 ? chunks.length : fullTextForward ? 1 : 0;
-    const mediaCount = items.length > 0 ? items.length : fallbackMediaCount;
+    const normalizedChunks = Array.isArray(chunks) ? chunks : [];
+    const expandedMediaNodes: Array<{ key: string; label: string }> = [];
+    items.forEach((m, idx) => {
+      const dim = m.width && m.height ? ` · ${m.width}×${m.height}` : '';
+      const dur = m.duration ? ` · ${formatShortDuration(m.duration)}` : '';
+      if (m.kind === 'livephoto') {
+        expandedMediaNodes.push({
+          key: `m-${idx}-img`,
+          label: `📸 实况图 #${idx + 1} 静态高清原图${dim}`,
+        });
+        expandedMediaNodes.push({
+          key: `m-${idx}-vid`,
+          label: `🎞️ 实况图 #${idx + 1} 动态实况短片${dur}`,
+        });
+      } else {
+        expandedMediaNodes.push({
+          key: `m-${idx}`,
+          label: `${m.kind === 'video' ? '🎬 无水印视频' : '🖼️ 无水印原图'} #${idx + 1}${dim}${dur}`,
+        });
+      }
+    });
+    const textNodeCount = normalizedChunks.length > 0 ? normalizedChunks.length : fullTextForward ? 1 : 0;
+    const mediaCount = expandedMediaNodes.length > 0 ? expandedMediaNodes.length : fallbackMediaCount;
     const totalNodes = textNodeCount + mediaCount;
     const samplePlaceholders =
-      items.length === 0 && mediaCount > 0 ? Array.from({ length: Math.min(mediaCount, 6) }, (_, i) => i + 1) : [];
+      expandedMediaNodes.length === 0 && mediaCount > 0
+        ? Array.from({ length: Math.min(mediaCount, 6) }, (_, i) => i + 1)
+        : [];
 
     return (
       <QQRow>
@@ -134,7 +159,7 @@ export const QQPreview: React.FC<QQPreviewProps> = ({
           <details className="forward-expand-details">
             <summary>展开查看内部转发节点明细 ({totalNodes} 条) ▾</summary>
             <div className="forward-node-list">
-              {chunks.map((chunk, i) => (
+              {normalizedChunks.map((chunk, i) => (
                 <div key={`t-${i}`} className="forward-node-item">
                   <strong>
                     文本节点 #{i + 1} ({sender})：
@@ -143,18 +168,14 @@ export const QQPreview: React.FC<QQPreviewProps> = ({
                   {renderHighlightedText(chunk)}
                 </div>
               ))}
-              {items.map((m, idx) => {
-                const dim = m.width && m.height ? ` · ${m.width}×${m.height}` : '';
-                const dur = m.duration ? ` · ${formatShortDuration(m.duration)}` : '';
-                return (
-                  <div key={`m-${idx}`} className="forward-node-item">
-                    <strong>媒体节点 ({sender})：</strong>{' '}
-                    {m.kind === 'livephoto'
-                      ? `📸 实况图 #${idx + 1} 静态高清原图${dim} + 🎞️ 动态实况短片${dur}`
-                      : `${m.kind === 'video' ? '🎬 无水印视频' : '🖼️ 无水印原图'} #${idx + 1}${dim}${dur}`}
-                  </div>
-                );
-              })}
+              {expandedMediaNodes.map((node, i) => (
+                <div key={node.key} className="forward-node-item">
+                  <strong>
+                    媒体节点 #{i + 1} ({sender})：
+                  </strong>{' '}
+                  {node.label}
+                </div>
+              ))}
               {samplePlaceholders.map((idx) => (
                 <div key={`p-${idx}`} className="forward-node-item">
                   <strong>媒体节点 #{idx} ({sender})：</strong> 🖼️ [平台直出无水印原图 #{idx}]
@@ -193,18 +214,21 @@ export const QQPreview: React.FC<QQPreviewProps> = ({
 
 export const UrlDiffInspector: React.FC<{
   diff?: URLDiffSummary;
+  cleanUrlEnabled?: boolean;
   onCopy: (text: string) => void;
-}> = ({ diff, onCopy }) => {
+}> = ({ diff, cleanUrlEnabled = true, onCopy }) => {
   if (!diff || !diff.clean) return null;
+  const hasStripped = Boolean(diff.stripped_params && diff.stripped_params.length > 0);
+  const showTrackingFreeLabels = cleanUrlEnabled || diff.changed || hasStripped;
   return (
     <div className="url-diff-box">
       <div className="row-between">
         <span className="text-xs muted">
-          <strong>链接净化前后对比（后端引擎实时输出）</strong>
+          <strong>{showTrackingFreeLabels ? '链接净化前后对比（后端引擎实时输出）' : '最终展示链接（已关闭追踪参数净化）'}</strong>
         </span>
         <button type="button" className="btn btn-secondary btn-xs" onClick={() => onCopy(diff.clean)}>
           <Copy size={12} />
-          复制纯净直链
+          {showTrackingFreeLabels ? '复制纯净直链' : '复制展示链接'}
         </button>
       </div>
       {diff.changed ? (
@@ -216,12 +240,12 @@ export const UrlDiffInspector: React.FC<{
         </div>
       ) : null}
       <div className="url-diff-row">
-        <span className="url-diff-label after">纯净直链</span>
+        <span className="url-diff-label after">{showTrackingFreeLabels ? '纯净直链' : '展示链接'}</span>
         <span className="mono text-xs truncate" title={diff.clean}>
           <strong>{diff.clean}</strong>
         </span>
       </div>
-      {diff.stripped_params && diff.stripped_params.length > 0 ? (
+      {hasStripped ? (
         <div className="row-gap-sm">
           {diff.stripped_params.map((chip) => (
             <span key={chip} className="stripped-chip">
@@ -229,8 +253,10 @@ export const UrlDiffInspector: React.FC<{
             </span>
           ))}
         </div>
-      ) : (
+      ) : showTrackingFreeLabels ? (
         <span className="text-xs muted">✓ 已为最简零追踪标准直链</span>
+      ) : (
+        <span className="text-xs muted">当前已关闭 URL 净化，展示链接未剥离原始参数</span>
       )}
     </div>
   );

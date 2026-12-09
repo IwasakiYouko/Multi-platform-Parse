@@ -231,7 +231,7 @@ export interface ParsePreviewResponse {
   visual_items: number;
   message2_mode: 'none' | 'direct_video' | 'merged_forward' | 'text_forward' | 'sequential';
   full_text_forward: boolean;
-  forward_text_chunks: string[];
+  forward_text_chunks: string[] | null;
   url_diff: URLDiffSummary;
 }
 
@@ -248,7 +248,7 @@ export interface TemplateRenderResponse {
   visual_items: number;
   message2_mode: 'none' | 'direct_video' | 'merged_forward' | 'text_forward' | 'sequential';
   full_text_forward: boolean;
-  forward_text_chunks: string[];
+  forward_text_chunks: string[] | null;
   url_diff: URLDiffSummary;
 }
 

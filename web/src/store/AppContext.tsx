@@ -24,9 +24,9 @@ export interface ToastItem {
 
 export interface SudoPromptState {
   open: boolean;
+  id: number;
   title: string;
   description: string;
-  resolve?: (ok: boolean) => void;
 }
 
 export interface LastEffectBanner {
@@ -55,6 +55,10 @@ interface AppContextValue {
   cache: CacheRecord[];
   bans: BanRecord[];
   history: ConfigSnapshotMeta[];
+  historyLoading: boolean;
+  historyError: string;
+  redirectBannerUrl: string;
+  clearRedirectBanner: () => void;
 
   toasts: ToastItem[];
   toast: (msg: string, kind?: ToastItem['kind']) => void;
@@ -103,7 +107,7 @@ interface AppContextValue {
     fieldKey?: string,
   ) => Promise<ConfigApplyResponse | null>;
   bulkPlatforms: (action: 'enable_all' | 'disable_all' | 'reset_templates' | 'reset_covers') => Promise<ConfigApplyResponse | null>;
-  putFullConfig: (nextCfg: Config, force?: boolean) => Promise<ConfigApplyResponse | null>;
+  putFullConfig: (nextCfg: Config, force?: boolean, baseRevision?: number) => Promise<ConfigApplyResponse | null>;
   rotateOneBotToken: () => Promise<string | null>;
   deleteCacheItem: (key: string) => Promise<void>;
   clearCache: (all: boolean) => Promise<void>;
@@ -129,6 +133,22 @@ function initialTheme(): 'light' | 'dark' {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
+function taskStatusRank(status: string): number {
+  switch (status) {
+    case 'queued':
+      return 0;
+    case 'running':
+      return 1;
+    case 'completed':
+    case 'failed':
+    case 'cancelled':
+    case 'rejected':
+      return 2;
+    default:
+      return 0;
+  }
+}
+
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, setTheme] = useState<'light' | 'dark'>(initialTheme);
   const [booting, setBooting] = useState(true);
@@ -148,6 +168,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [cache, setCache] = useState<CacheRecord[]>([]);
   const [bans, setBans] = useState<BanRecord[]>([]);
   const [history, setHistory] = useState<ConfigSnapshotMeta[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [redirectBannerUrl, setRedirectBannerUrl] = useState('');
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [lastEffect, setLastEffect] = useState<LastEffectBanner | null>(null);
@@ -157,17 +180,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [sudoPrompt, setSudoPrompt] = useState<SudoPromptState>({
     open: false,
+    id: 0,
     title: '安全解锁（短期提权）',
     description: '验证一次管理员密码后，10 分钟内修改 Cookie、代理、OneBot 凭据与安全策略均可直接即时生效。',
   });
+  const sudoSessionRef = useRef<{ id: number; waiters: Array<(ok: boolean) => void> } | null>(null);
+  const sudoIdCounterRef = useRef(0);
+  const sessionEpochRef = useRef(0);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [drawerPlatformId, setDrawerPlatformId] = useState('');
 
   const [sandboxUrl, setSandboxUrl] = useState('');
   const [sandboxTemplate, setSandboxTemplate] = useState('');
-  const [sandboxLoading, setSandboxLoading] = useState(false);
+  const [sandboxPreviewing, setSandboxPreviewing] = useState(false);
+  const [sandboxEnqueuing, setSandboxEnqueuing] = useState(false);
+  const sandboxBusyRef = useRef(false);
   const [sandboxResult, setSandboxResult] = useState<ParsePreviewResponse | null>(null);
   const sandboxSeqRef = useRef(0);
+  const sandboxLoading = sandboxPreviewing || sandboxEnqueuing;
 
   // Serialize config writes so rapid toggles always carry the newest revision cleanly.
   const mutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -261,13 +291,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const adoptConfigSnapshot = useCallback((nextCfg: Config | undefined | null, nextRev: number, force = false) => {
+    if (!nextCfg) return;
+    if (!force && nextRev > 0 && nextRev < revisionRef.current) {
+      return;
+    }
+    if (nextRev > 0 || force) {
+      revisionRef.current = nextRev;
+      setRevision(nextRev);
+    }
+    setConfig(nextCfg);
+  }, []);
+
+  const clearRedirectBanner = useCallback(() => {
+    setRedirectBannerUrl('');
+  }, []);
+
+  const settleSudoWaiters = useCallback((ok: boolean, targetId?: number) => {
+    const cur = sudoSessionRef.current;
+    if (!cur) return;
+    if (targetId !== undefined && cur.id !== targetId) return;
+    sudoSessionRef.current = null;
+    setSudoPrompt((prev) => ({ ...prev, open: false }));
+    for (const resolve of cur.waiters) {
+      resolve(ok);
+    }
+  }, []);
+
   const clearAuth = useCallback(() => {
+    sessionEpochRef.current += 1;
+    settleSudoWaiters(false);
     setMe(null);
     setCsrfToken('');
     setElevatedUntilMs(0);
+    revisionRef.current = 0;
+    setRevision(0);
+    setConfig(null);
+    setRedirectBannerUrl('');
     setDrawerPlatformId('');
     setHistoryOpen(false);
-  }, []);
+  }, [settleSudoWaiters]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -277,11 +340,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [clearAuth]);
 
   const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    setHistoryError('');
     try {
       const res = await apiRequest<{ current_revision: number; items: ConfigSnapshotMeta[] }>('/api/config/history?limit=25');
       setHistory(res.items || []);
-    } catch {
-      // ignore transient error
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : '读取历史配置快照失败');
+    } finally {
+      setHistoryLoading(false);
     }
   }, []);
 
@@ -313,9 +380,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         apiRequest<BanRecord[]>('/api/bans').catch(() => []),
       ]);
       setPlatforms(plats || []);
-      setConfig(cfgState.config);
-      setRevision(cfgState.revision);
-      revisionRef.current = cfgState.revision;
+      adoptConfigSnapshot(cfgState.config, cfgState.revision, revisionRef.current === 0);
       setStatus(st);
       setTasks(tk || []);
       setCache(ca || []);
@@ -328,14 +393,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         toast(err.message, 'error');
       }
     }
-  }, [toast]);
+  }, [adoptConfigSnapshot, toast]);
 
   const enterConsole = useCallback(async (meData: MeResponse) => {
+    sessionEpochRef.current += 1;
+    settleSudoWaiters(false);
     applyMeState(meData);
     if (!meData.must_change_password) {
       await refreshAll(true);
     }
-  }, [applyMeState, refreshAll]);
+  }, [applyMeState, refreshAll, settleSudoWaiters]);
 
   const logout = useCallback(async () => {
     try {
@@ -369,6 +436,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     if (!me || me.must_change_password) return;
     let closed = false;
+    let hasConnectedOnce = false;
     let es: EventSource | null = null;
     let statusDebounce: number | null = null;
     let reconnectTimer: number | null = null;
@@ -393,13 +461,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       es.addEventListener('hello', (ev) => {
         setSseState('connected');
+        const reconnected = hasConnectedOnce;
+        hasConnectedOnce = true;
         try {
           const data = JSON.parse((ev as MessageEvent).data) as { revision?: number };
           if (data.revision && data.revision !== revisionRef.current && revisionRef.current > 0) {
             void refreshAll(true);
+          } else if (reconnected) {
+            void refreshRuntime();
           }
         } catch {
-          // ignore
+          if (reconnected) void refreshRuntime();
         }
       });
 
@@ -411,10 +483,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             summary?: string;
             effects?: string[];
           };
-          if (data.config && data.revision >= revisionRef.current) {
-            revisionRef.current = data.revision;
-            setRevision(data.revision);
-            setConfig(data.config);
+          if (data.config && data.revision > 0) {
+            adoptConfigSnapshot(data.config, data.revision);
           }
         } catch {
           // ignore
@@ -432,12 +502,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setTasks((prev) => {
             const idx = prev.findIndex((item) => item.id === t.id);
             if (idx >= 0) {
+              const cur = prev[idx];
+              const curRank = taskStatusRank(cur.status);
+              const nextRank = taskStatusRank(t.status);
+              if (nextRank < curRank) {
+                return prev;
+              }
+              if (nextRank === curRank && cur.updated_at && t.updated_at) {
+                const curTs = new Date(cur.updated_at).getTime();
+                const nextTs = new Date(t.updated_at).getTime();
+                if (!Number.isNaN(curTs) && !Number.isNaN(nextTs) && nextTs < curTs) {
+                  return prev;
+                }
+              }
               const next = [...prev];
-              next[idx] = { ...next[idx], ...t };
+              next[idx] = { ...cur, ...t };
               return next;
             }
             return [t, ...prev].slice(0, 200);
           });
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener('tasks.changed', async () => {
+        try {
+          const tk = await apiRequest<TaskRecord[]>('/api/tasks?limit=200');
+          if (!closed) setTasks(tk || []);
         } catch {
           // ignore
         }
@@ -468,7 +560,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
 
       es.addEventListener('resync', () => {
-        void refreshRuntime();
+        void refreshAll(true);
       });
 
       es.onerror = () => {
@@ -500,22 +592,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.clearInterval(uptimeTimer);
       es?.close();
     };
-  }, [me, refreshAll, refreshRuntime]);
+  }, [me, adoptConfigSnapshot, refreshAll, refreshRuntime]);
 
   const requestSudoUnlock = useCallback((title?: string, description?: string): Promise<boolean> => {
     return new Promise<boolean>((resolve) => {
+      if (sudoSessionRef.current) {
+        sudoSessionRef.current.waiters.push(resolve);
+        return;
+      }
+      const id = ++sudoIdCounterRef.current;
+      sudoSessionRef.current = { id, waiters: [resolve] };
       setSudoPrompt({
         open: true,
+        id,
         title: title || '验证管理员密码（解锁 10 分钟）',
         description:
           description ||
           '本次操作涉及 Cookie、代理凭据、OneBot 鉴权、安全策略或网络监听。验证一次密码后，10 分钟内所有敏感修改均可直接即时生效。',
-        resolve,
       });
     });
   }, []);
 
   const confirmSudoPassword = useCallback(async (password: string) => {
+    const promptId = sudoSessionRef.current?.id;
+    const epoch = sessionEpochRef.current;
     const res = await apiRequest<{
       elevated: boolean;
       elevated_until: string;
@@ -524,21 +624,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       method: 'POST',
       body: { current_password: password },
     });
+    if (sessionEpochRef.current !== epoch) {
+      return;
+    }
     const until = res.elevated_until ? new Date(res.elevated_until).getTime() : Date.now() + res.elevated_remaining_seconds * 1000;
     setElevatedUntilMs(until);
-    setSudoPrompt((prev) => {
-      prev.resolve?.(true);
-      return { ...prev, open: false, resolve: undefined };
-    });
+    if (promptId !== undefined) {
+      settleSudoWaiters(true, promptId);
+    }
     toast('已进入安全解锁态（10 分钟内修改敏感配置免再输密码）', 'success');
-  }, [toast]);
+  }, [settleSudoWaiters, toast]);
 
   const cancelSudoPrompt = useCallback(() => {
-    setSudoPrompt((prev) => {
-      prev.resolve?.(false);
-      return { ...prev, open: false, resolve: undefined };
-    });
-  }, []);
+    settleSudoWaiters(false);
+  }, [settleSudoWaiters]);
 
   const lockSudo = useCallback(async () => {
     try {
@@ -555,19 +654,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     <T extends ConfigApplyResponse>(
       fn: (rev: number) => Promise<T>,
       fieldKey?: string,
-      opts?: { silentToast?: boolean },
+      opts?: { silentToast?: boolean; fixedRevision?: number },
     ): Promise<T | null> => {
+      const originEpoch = sessionEpochRef.current;
       const task = async (): Promise<T | null> => {
+        if (sessionEpochRef.current !== originEpoch) {
+          setFieldState(fieldKey, 'idle');
+          return null;
+        }
         setFieldState(fieldKey, 'saving');
-        const execOnce = async (): Promise<T> => fn(revisionRef.current);
+        const execOnce = async (): Promise<T> => fn(opts?.fixedRevision !== undefined ? opts.fixedRevision : revisionRef.current);
         try {
           let res: T;
           try {
             res = await execOnce();
           } catch (err) {
+            if (sessionEpochRef.current !== originEpoch) {
+              setFieldState(fieldKey, 'idle');
+              return null;
+            }
             if (err instanceof ApiError && err.status === 403 && err.code === 'elevation_required') {
               const unlocked = await requestSudoUnlock();
-              if (!unlocked) {
+              if (!unlocked || sessionEpochRef.current !== originEpoch) {
                 setFieldState(fieldKey, 'idle');
                 return null;
               }
@@ -576,18 +684,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               const latestRev = Number(err.payload?.revision || 0);
               const latestCfg = err.payload?.config as Config | undefined;
               if (latestCfg && latestRev > 0) {
-                revisionRef.current = latestRev;
-                setRevision(latestRev);
-                setConfig(latestCfg);
+                adoptConfigSnapshot(latestCfg, latestRev);
               }
               throw err;
             } else {
               throw err;
             }
           }
-          revisionRef.current = res.revision;
-          setRevision(res.revision);
-          setConfig(res.config);
+          if (sessionEpochRef.current !== originEpoch) {
+            return null;
+          }
+          adoptConfigSnapshot(res.config, res.revision);
+          if (res.redirect_url) {
+            setRedirectBannerUrl(res.redirect_url);
+          }
           setFieldState(fieldKey, 'saved');
           const effectDetail = res.effects && res.effects.length > 0 ? res.effects.join('；') : undefined;
           showEffectBanner('✓ 已即时生效', effectDetail, 'success');
@@ -596,6 +706,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           return res;
         } catch (err) {
+          if (sessionEpochRef.current !== originEpoch) {
+            setFieldState(fieldKey, 'idle');
+            return null;
+          }
           setFieldState(fieldKey, 'error');
           const msg = err instanceof Error ? err.message : '保存失败';
           showEffectBanner('保存未生效', msg, 'error');
@@ -611,7 +725,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       );
       return chained;
     },
-    [requestSudoUnlock, setFieldState, showEffectBanner, toast],
+    [adoptConfigSnapshot, requestSudoUnlock, setFieldState, showEffectBanner, toast],
   );
 
   const patchSection = useCallback(
@@ -667,8 +781,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const putFullConfig = useCallback(
-    async (nextCfg: Config, force = false) => {
+    async (nextCfg: Config, force = false, baseRevision?: number) => {
       const qs = force ? '?force=1' : '';
+      const fixedRev = baseRevision !== undefined ? baseRevision : revisionRef.current;
       return runConfigMutation<ConfigApplyResponse>(
         (rev) =>
           apiRequest<ConfigApplyResponse>(`/api/config${qs}`, {
@@ -677,6 +792,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             body: nextCfg,
           }),
         'config.import',
+        { fixedRevision: fixedRev > 0 ? fixedRev : undefined },
       );
     },
     [runConfigMutation],
@@ -693,7 +809,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'config.rollback',
       );
       if (res) {
-        toast(`已回滚并即时恢复至版本 #${revTarget}`, 'success');
+        if (res.redirect_url) {
+          setRedirectBannerUrl(res.redirect_url);
+          toast(`已回滚至版本 #${revTarget}，监听地址已切换，请前往上方新地址继续访问`, 'warn');
+        } else {
+          toast(`已回滚并即时恢复至版本 #${revTarget}`, 'success');
+        }
         void loadHistory();
         return true;
       }
@@ -703,6 +824,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const rotateOneBotToken = useCallback(async (): Promise<string | null> => {
+    const originEpoch = sessionEpochRef.current;
     const exec = async () =>
       apiRequest<{ token: string; revision: number; config: Config; effects: string[] }>('/api/onebot/token', {
         method: 'POST',
@@ -713,25 +835,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         res = await exec();
       } catch (err) {
+        if (sessionEpochRef.current !== originEpoch) return null;
         if (err instanceof ApiError && err.status === 403 && err.code === 'elevation_required') {
           const ok = await requestSudoUnlock('轮换 OneBot Access Token', '轮换后会立即断开旧 Token 的机器人连接，请先验证管理员密码。');
-          if (!ok) return null;
+          if (!ok || sessionEpochRef.current !== originEpoch) return null;
           res = await exec();
         } else {
           throw err;
         }
       }
-      revisionRef.current = res.revision;
-      setRevision(res.revision);
-      setConfig(res.config);
+      if (sessionEpochRef.current !== originEpoch) return null;
+      adoptConfigSnapshot(res.config, res.revision);
       showEffectBanner('✓ Token 已轮换生效', '旧连接已立即断开，请复制新密钥至 NapCat', 'success');
       toast('OneBot Token 已轮换并立即生效', 'success');
       return res.token;
     } catch (err) {
-      if (err instanceof Error) toast(err.message, 'error');
+      if (sessionEpochRef.current === originEpoch && err instanceof Error) toast(err.message, 'error');
       return null;
     }
-  }, [requestSudoUnlock, showEffectBanner, toast]);
+  }, [adoptConfigSnapshot, requestSudoUnlock, showEffectBanner, toast]);
 
   const deleteCacheItem = useCallback(
     async (key: string) => {
@@ -782,6 +904,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const reloadTLS = useCallback(async () => {
+    const originEpoch = sessionEpochRef.current;
     const exec = async () =>
       apiRequest<{ ok: boolean; cert: { subject?: string; not_after?: string; dns_names?: string[] } }>('/api/system/tls/reload', {
         method: 'POST',
@@ -791,25 +914,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         res = await exec();
       } catch (err) {
+        if (sessionEpochRef.current !== originEpoch) return null;
         if (err instanceof ApiError && err.status === 403 && err.code === 'elevation_required') {
           const ok = await requestSudoUnlock('原地热重载 TLS 证书', '请验证管理员密码以从磁盘重新加载当前证书与私钥。');
-          if (!ok) return null;
+          if (!ok || sessionEpochRef.current !== originEpoch) return null;
           res = await exec();
         } else {
           throw err;
         }
       }
+      if (sessionEpochRef.current !== originEpoch) return null;
       showEffectBanner('✓ TLS 证书已热重载', res.cert?.subject ? `主题：${res.cert.subject}` : undefined, 'success');
       toast('TLS 证书已从磁盘热重载生效', 'success');
       return res.cert || null;
     } catch (err) {
-      if (err instanceof Error) toast(err.message, 'error');
+      if (sessionEpochRef.current === originEpoch && err instanceof Error) toast(err.message, 'error');
       return null;
     }
   }, [requestSudoUnlock, showEffectBanner, toast]);
 
   const runSandboxPreview = useCallback(
     async (urlOverride?: string, templateOverride?: string) => {
+      if (sandboxBusyRef.current) return;
       const targetUrl = (urlOverride !== undefined ? urlOverride : sandboxUrl).trim();
       const targetTpl = templateOverride !== undefined ? templateOverride : sandboxTemplate;
       if (!targetUrl) {
@@ -817,7 +943,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return;
       }
       const seq = ++sandboxSeqRef.current;
-      setSandboxLoading(true);
+      sandboxBusyRef.current = true;
+      setSandboxPreviewing(true);
       try {
         const res = await apiRequest<ParsePreviewResponse>('/api/parse/preview', {
           method: 'POST',
@@ -832,7 +959,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } finally {
         if (seq === sandboxSeqRef.current) {
-          setSandboxLoading(false);
+          sandboxBusyRef.current = false;
+          setSandboxPreviewing(false);
         }
       }
     },
@@ -841,12 +969,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const runSandboxEnqueue = useCallback(
     async (urlOverride?: string) => {
+      if (sandboxBusyRef.current) return;
       const targetUrl = (urlOverride !== undefined ? urlOverride : sandboxUrl).trim();
       if (!targetUrl) {
         toast('请先输入要测试的链接或分享口令', 'error');
         return;
       }
-      setSandboxLoading(true);
+      sandboxBusyRef.current = true;
+      setSandboxEnqueuing(true);
       try {
         const res = await apiRequest<{ id: string }>('/api/parse', {
           method: 'POST',
@@ -856,7 +986,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         if (err instanceof Error) toast(err.message, 'error');
       } finally {
-        setSandboxLoading(false);
+        sandboxBusyRef.current = false;
+        setSandboxEnqueuing(false);
       }
     },
     [sandboxUrl, toast],
@@ -898,6 +1029,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cache,
       bans,
       history,
+      historyLoading,
+      historyError,
+      redirectBannerUrl,
+      clearRedirectBanner,
       toasts,
       toast,
       lastEffect,
@@ -955,6 +1090,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       cache,
       bans,
       history,
+      historyLoading,
+      historyError,
+      redirectBannerUrl,
+      clearRedirectBanner,
       toasts,
       toast,
       lastEffect,

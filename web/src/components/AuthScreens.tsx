@@ -78,7 +78,13 @@ export const LoginScreen: React.FC = () => {
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="请输入管理员密码"
               />
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowPwd((v) => !v)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowPwd((v) => !v)}
+                aria-label={showPwd ? '隐藏登录密码' : '显示登录密码'}
+                title={showPwd ? '隐藏登录密码' : '显示登录密码'}
+              >
                 {showPwd ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>
@@ -162,7 +168,13 @@ export const ForcePasswordScreen: React.FC = () => {
                 onChange={(e) => setCurrentPassword(e.target.value)}
                 placeholder="输入刚登录使用的初始密码"
               />
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowCur((v) => !v)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowCur((v) => !v)}
+                aria-label={showCur ? '隐藏当前初始密码' : '显示当前初始密码'}
+                title={showCur ? '隐藏当前初始密码' : '显示当前初始密码'}
+              >
                 {showCur ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>
@@ -180,7 +192,13 @@ export const ForcePasswordScreen: React.FC = () => {
                 onChange={(e) => setNewPassword(e.target.value)}
                 placeholder="建议包含大小写字母、数字与符号"
               />
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowNew((v) => !v)}>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowNew((v) => !v)}
+                aria-label={showNew ? '隐藏新管理员密码' : '显示新管理员密码'}
+                title={showNew ? '隐藏新管理员密码' : '显示新管理员密码'}
+              >
                 {showNew ? <EyeOff size={14} /> : <Eye size={14} />}
               </button>
             </div>

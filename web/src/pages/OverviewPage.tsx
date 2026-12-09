@@ -240,7 +240,11 @@ export const OverviewPage: React.FC = () => {
                 ) : null}
               </div>
 
-              <UrlDiffInspector diff={sandboxResult.url_diff} onCopy={(t) => void copyText(t)} />
+              <UrlDiffInspector
+                diff={sandboxResult.url_diff}
+                cleanUrlEnabled={config.media.clean_url}
+                onCopy={(t) => void copyText(t)}
+              />
 
               {sandboxResult.result.media && sandboxResult.result.media.length > 0 ? (
                 <div>
@@ -279,7 +283,7 @@ export const OverviewPage: React.FC = () => {
               platformLabel={platformName(sandboxResult.result.platform)}
               authorLabel={sandboxResult.result.author || ''}
               fullTextForward={sandboxResult.full_text_forward}
-              forwardChunks={sandboxResult.forward_text_chunks}
+              forwardChunks={sandboxResult.forward_text_chunks ?? []}
               mediaList={sandboxResult.result.media}
             />
           </div>

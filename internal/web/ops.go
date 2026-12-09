@@ -11,15 +11,12 @@ import (
 	"multiparse/internal/store"
 )
 
-func (s *Server) handleOneBotTokenRotate(w http.ResponseWriter, r *http.Request, a store.Session) {
+func (s *Server) handleOneBotTokenRotate(w http.ResponseWriter, r *http.Request, a store.Session, token string) {
 	var b struct {
 		Password string `json:"current_password"`
 	}
 	if err := decode(w, r, &b); err != nil {
 		failure(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if !s.requireElevation(w, r, a, b.Password) {
 		return
 	}
 	generated, err := store.RandomToken()
@@ -29,6 +26,9 @@ func (s *Server) handleOneBotTokenRotate(w http.ResponseWriter, r *http.Request,
 	}
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
+	if !s.requireElevation(w, r, token, b.Password) {
+		return
+	}
 	c := s.st.Config()
 	c.OneBot.Token = generated
 	rev, effects, _, statusCode, err := s.applyConfigWithMeta(r, c, 0, a.Username, "轮换 OneBot Access Token")
@@ -173,7 +173,7 @@ func (s *Server) handleBanDelete(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request, a store.Session) {
+func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request, token string) {
 	var b struct {
 		Platform string  `json:"platform"`
 		Mode     *string `json:"mode"`
@@ -189,7 +189,11 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request, a store
 		return
 	}
 	hasCustomOverride := b.Mode != nil || b.URL != nil || b.Overseas != nil
-	if hasCustomOverride && s.hooks.TestProxyWithConfig != nil {
+	if hasCustomOverride {
+		if s.hooks.TestProxyWithConfig == nil {
+			failure(w, http.StatusServiceUnavailable, "候选代理测试服务不可用")
+			return
+		}
 		cfg := s.st.Config()
 		if b.Mode != nil {
 			cfg.Proxy.Mode = strings.TrimSpace(*b.Mode)
@@ -197,7 +201,7 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request, a store
 		if b.URL != nil {
 			raw := strings.TrimSpace(*b.URL)
 			if raw != secretSentinel {
-				if raw != cfg.Proxy.URL && !s.requireElevation(w, r, a, "") {
+				if raw != cfg.Proxy.URL && !s.requireElevation(w, r, token, "") {
 					return
 				}
 				cfg.Proxy.URL = raw
@@ -230,8 +234,10 @@ func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request, a store
 	reply(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleTLSReload(w http.ResponseWriter, r *http.Request, a store.Session) {
-	if !s.requireElevation(w, r, a, "") {
+func (s *Server) handleTLSReload(w http.ResponseWriter, r *http.Request, token string) {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	if !s.requireElevation(w, r, token, "") {
 		return
 	}
 	if s.hooks.ReloadTLS == nil {

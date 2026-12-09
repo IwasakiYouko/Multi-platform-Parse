@@ -4,7 +4,8 @@ import { useApp } from '../store/AppContext';
 import { formatTime } from '../utils/format';
 
 export const HistoryDrawer: React.FC = () => {
-  const { historyOpen, setHistoryOpen, history, revision, loadHistory, rollbackRevision } = useApp();
+  const { historyOpen, setHistoryOpen, history, historyLoading, historyError, revision, loadHistory, rollbackRevision } =
+    useApp();
   const [rollingRev, setRollingRev] = useState<number | null>(null);
 
   useEffect(() => {
@@ -42,7 +43,20 @@ export const HistoryDrawer: React.FC = () => {
         </div>
 
         <div className="drawer-body">
-          {history.length === 0 ? (
+          {historyLoading && history.length === 0 ? (
+            <div className="empty-state-box">
+              <strong>正在加载历史快照…</strong>
+              <span className="text-xs">正在读取最近 25 次加密配置版本记录</span>
+            </div>
+          ) : historyError ? (
+            <div className="empty-state-box">
+              <strong>历史快照加载失败</strong>
+              <span className="text-xs">{historyError}</span>
+              <button type="button" className="btn btn-secondary btn-xs" onClick={() => void loadHistory()}>
+                重新加载
+              </button>
+            </div>
+          ) : history.length === 0 ? (
             <div className="empty-state-box">
               <strong>暂无历史快照</strong>
               <span className="text-xs">每次即时生效的参数更改都会自动归档在此，支持随时一键撤销恢复</span>

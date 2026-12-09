@@ -104,6 +104,9 @@ func computeDeliveryPreview(cfg model.Config, res model.ParseResult, tmplOverrid
 		}
 	}
 	textChunks := policy.ForwardTextChunksWithTemplate(cfg, effectiveTemplate, res)
+	if textChunks == nil {
+		textChunks = []string{}
+	}
 	msg2Mode := "none"
 	showCover := false
 	if cfg.Media.AutoDownload {
@@ -260,6 +263,7 @@ func (s *Server) handleTemplateRender(w http.ResponseWriter, r *http.Request) {
 	cfg := s.st.Config()
 	applyPreviewOverrides(&cfg, b.Overrides)
 
+	isGlobal := strings.TrimSpace(b.Platform) == ""
 	platformID := strings.TrimSpace(b.Platform)
 	if platformID == "" {
 		platformID = "xhs"
@@ -271,13 +275,21 @@ func (s *Server) handleTemplateRender(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if pol, exists := cfg.Platforms[platformID]; exists {
+		if isGlobal {
+			// Global preview must reflect the global template & cover policy,
+			// never a platform-specific override saved on the sample platform.
+			pol.TemplateMode = "inherit"
+			pol.MessageTemplate = ""
+			pol.CoverMode = "inherit"
+			if b.Template != "" {
+				cfg.Media.MessageTemplate = b.Template
+			}
+		}
 		if b.TemplateMode != "" {
 			pol.TemplateMode = b.TemplateMode
 		}
 		if b.TemplateMode == "custom" {
 			pol.MessageTemplate = b.Template
-		} else if b.Platform == "" && b.Template != "" {
-			cfg.Media.MessageTemplate = b.Template
 		}
 		if b.CoverMode != "" {
 			pol.CoverMode = b.CoverMode
@@ -287,15 +299,15 @@ func (s *Server) handleTemplateRender(w http.ResponseWriter, r *http.Request) {
 
 	sample := buildPlatformSample(meta, b.SampleURL)
 	var explicit string
-	if b.Platform == "" && b.TemplateMode == "" && strings.TrimSpace(b.Template) != "" {
-		if cfg.Media.ShowInfo {
-			explicit = b.Template
-		}
+	if isGlobal && b.TemplateMode == "" && strings.TrimSpace(b.Template) != "" && cfg.Media.ShowInfo {
+		explicit = b.Template
 	}
 	payload := computeDeliveryPreview(cfg, sample, explicit)
-	if b.Platform == "" && !cfg.Media.ShowInfo && b.TemplateMode == "" {
+	if isGlobal && !cfg.Media.ShowInfo && b.TemplateMode == "" {
 		payload["rendered"] = ""
 		payload["effective_template"] = ""
+		payload["forward_text_chunks"] = []string{}
+		payload["full_text_forward"] = false
 	}
 	payload["platform"] = meta.ID
 	payload["platform_name"] = meta.Name

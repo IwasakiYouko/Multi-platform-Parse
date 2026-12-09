@@ -13,6 +13,7 @@ import (
 const (
 	maxSSESubscribers = 16
 	sseChannelBuffer  = 32
+	sseWriteTimeout   = 5 * time.Second
 )
 
 type sseEvent struct {
@@ -110,13 +111,33 @@ func (s *Server) PublishEvent(kind string, payload any) {
 	}
 }
 
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ store.Session) {
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, a store.Session, token string) {
+	waitDur := time.Until(a.ExpiresAt)
+	if waitDur <= 0 {
+		failure(w, http.StatusUnauthorized, "请重新登录")
+		return
+	}
 	sub, ok := s.broker.Subscribe()
 	if !ok {
 		failure(w, http.StatusServiceUnavailable, "实时连接数已达上限，请关闭多余标签页")
 		return
 	}
 	defer s.broker.Unsubscribe(sub)
+
+	sessionValid := func() bool {
+		sess, err := s.st.Session(token)
+		if err != nil || !time.Now().Before(sess.ExpiresAt) {
+			return false
+		}
+		cfg := s.st.Config()
+		if len(cfg.Server.AdminNetworks) > 0 {
+			addr, err := clientIP(r, cfg)
+			if err != nil || !inNetworks(addr, cfg.Server.AdminNetworks) {
+				return false
+			}
+		}
+		return true
+	}
 
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -125,11 +146,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ store.Se
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	writeEvent := func(kind string, data []byte) error {
-		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, data); err != nil {
+	writeRaw := func(payload string) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
+		if _, err := fmt.Fprint(w, payload); err != nil {
 			return err
 		}
 		return rc.Flush()
+	}
+
+	writeEvent := func(kind string, data []byte) error {
+		return writeRaw(fmt.Sprintf("event: %s\ndata: %s\n\n", kind, data))
 	}
 
 	hello, _ := json.Marshal(map[string]any{
@@ -140,6 +166,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ store.Se
 		return
 	}
 
+	expiryTimer := time.NewTimer(waitDur)
+	defer expiryTimer.Stop()
 	ticker := time.NewTicker(20 * time.Second)
 	defer ticker.Stop()
 
@@ -149,14 +177,19 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ store.Se
 			return
 		case <-s.broker.done:
 			return
+		case <-expiryTimer.C:
+			return
 		case <-ticker.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+			if !sessionValid() {
 				return
 			}
-			if err := rc.Flush(); err != nil {
+			if err := writeRaw(": ping\n\n"); err != nil {
 				return
 			}
 		case ev := <-sub.ch:
+			if !sessionValid() {
+				return
+			}
 			if err := writeEvent(ev.Kind, ev.Data); err != nil {
 				return
 			}

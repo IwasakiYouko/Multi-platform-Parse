@@ -64,19 +64,21 @@ type Service struct {
 	active           map[string]running
 	slots            int
 	changed          chan struct{}
-	cacheMu          sync.Mutex
-	leases           map[string]int
-	pending          map[string]bool
-	flights          map[string]*flight
-	lastCleanupError string
-	signingKey       []byte
-	cooldowns        map[string]cooldownEntry
-	cookieMu         sync.Mutex
-	cookieAlerts     map[string]model.CookieAlert
-	eventMu          sync.RWMutex
-	onEvent          func(kind string, payload any)
-	resolve          func(context.Context, model.Config, string) (*model.ParseResult, error)
-	prepare          func(context.Context, model.Config, model.ParseResult, string) ([]model.Artifact, error)
+	cacheMu            sync.Mutex
+	leases             map[string]int
+	pending            map[string]bool
+	flights            map[string]*flight
+	evictBudgetPending bool
+	lastCleanupError   string
+	signingKey         []byte
+	cooldowns          map[string]cooldownEntry
+	cookieMu           sync.Mutex
+	cookieAlerts       map[string]model.CookieAlert
+	eventMu            sync.RWMutex
+	onEvent            func(kind string, payload any)
+	onSlotWait         func()
+	resolve            func(context.Context, model.Config, string) (*model.ParseResult, error)
+	prepare            func(context.Context, model.Config, model.ParseResult, string) ([]model.Artifact, error)
 }
 
 func New(st *store.Store, m *media.Manager, sender Sender) *Service {
@@ -102,7 +104,7 @@ func New(st *store.Store, m *media.Manager, sender Sender) *Service {
 	s.signingKey = []byte(model.NewID() + model.NewID())
 	s.resolve = parser.Resolve
 	if m != nil {
-		m.SetConfigFunc(st.Config)
+		m.SetLimitsFunc(st.MediaLimits)
 		s.prepare = m.Prepare
 	}
 	for range 16 {
@@ -330,16 +332,29 @@ func (s *Service) invalidatePlatformCache(platform string) int {
 }
 
 // evictToDiskBudget removes the oldest unleased cache entries (LRU/oldest-first)
-// until media disk usage fits within limit.
+// until media disk usage fits within limit. If leased entries prevent reaching
+// limit immediately, eviction resumes when leases are released or on janitor ticks.
 func (s *Service) evictToDiskBudget(limit int64) (int, int64, error) {
 	if s.media == nil || limit < 0 {
 		return 0, 0, nil
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
+	return s.evictToDiskBudgetLocked(limit)
+}
+
+func (s *Service) evictToDiskBudgetLocked(limit int64) (int, int64, error) {
+	if s.media == nil || limit < 0 {
+		s.evictBudgetPending = false
+		return 0, 0, nil
+	}
 	used, err := s.media.Usage()
-	if err != nil || used <= limit {
+	if err != nil {
 		return 0, 0, err
+	}
+	if used <= limit {
+		s.evictBudgetPending = false
+		return 0, 0, nil
 	}
 	entries, err := s.st.ListCache()
 	if err != nil {
@@ -374,6 +389,12 @@ func (s *Service) evictToDiskBudget(limit int64) (int, int64, error) {
 		if after, aErr := s.media.Usage(); aErr == nil && before > after {
 			freed += before - after
 		}
+	}
+	if finalUsed, uErr := s.media.Usage(); uErr == nil {
+		s.evictBudgetPending = finalUsed > limit
+	} else {
+		s.evictBudgetPending = true
+		errs = append(errs, uErr)
 	}
 	if len(errs) > 0 {
 		s.lastCleanupError = errors.Join(errs...).Error()
@@ -490,29 +511,34 @@ func (s *Service) submitWithCallback(ctx context.Context, target model.Target, r
 	if err := s.st.PutTask(task); err != nil {
 		return "", err
 	}
+	// Publish queued strictly before sending into s.queue so a worker cannot emit
+	// running/completed ahead of the queued event.
+	s.emitEvent("task.upsert", task)
 	select {
 	case <-ctx.Done():
 		task.Status = "cancelled"
 		task.Message = "请求已取消"
-		_ = s.st.PutTask(task)
-		s.emitEvent("task.upsert", task)
+		if err := s.st.PutTask(task); err == nil {
+			s.emitEvent("task.upsert", task)
+		}
 		return "", ctx.Err()
 	case <-s.ctx.Done():
 		task.Status = "cancelled"
 		task.Message = "服务已停止"
-		_ = s.st.PutTask(task)
-		s.emitEvent("task.upsert", task)
+		if err := s.st.PutTask(task); err == nil {
+			s.emitEvent("task.upsert", task)
+		}
 		return "", errors.New("服务已停止")
 	case s.queue <- work{task: task, target: target, cooldownKey: guard, onDone: onDone}:
 		queued = true
-		s.emitEvent("task.upsert", task)
 		s.emitEvent("status.patch", nil)
 		return id, nil
 	default:
 		task.Status = "rejected"
 		task.Message = "任务队列已满"
-		_ = s.st.PutTask(task)
-		s.emitEvent("task.upsert", task)
+		if err := s.st.PutTask(task); err == nil {
+			s.emitEvent("task.upsert", task)
+		}
 		return "", errors.New("任务队列已满，请稍后重试")
 	}
 }
@@ -557,7 +583,11 @@ func (s *Service) takeSlot() bool {
 			return true
 		}
 		ch := s.changed
+		onWait := s.onSlotWait
 		s.mu.Unlock()
+		if onWait != nil {
+			onWait()
+		}
 		select {
 		case <-ch:
 		case <-s.ctx.Done():
@@ -573,6 +603,8 @@ func (s *Service) finish(t *model.Task, status, message string) {
 	t.ExpiresAt = t.UpdatedAt.Add(time.Duration(s.st.Config().Cache.TTLHours) * time.Hour)
 	if err := s.st.PutTask(*t); err != nil {
 		slog.Error("任务记录保存失败", "error", err)
+		s.emitEvent("status.patch", nil)
+		return
 	}
 	s.emitEvent("task.upsert", *t)
 	s.emitEvent("status.patch", nil)
@@ -603,8 +635,9 @@ func (s *Service) execute(w work) {
 	}
 	w.task.Status = "running"
 	w.task.UpdatedAt = time.Now().UTC()
-	_ = s.st.PutTask(w.task)
-	s.emitEvent("task.upsert", w.task)
+	if err := s.st.PutTask(w.task); err == nil {
+		s.emitEvent("task.upsert", w.task)
+	}
 	s.emitEvent("status.patch", nil)
 	key := parserCacheKey(w.task.Platform, w.task.URL, cfg)
 	w.task.CacheKey = key
@@ -790,6 +823,7 @@ func (s *Service) findCanonicalCacheLocked(platform, canonURL string, cfg model.
 }
 
 func (s *Service) acquire(ctx context.Context, cfg model.Config, raw, key string) (*model.CacheEntry, func(), error) {
+	restarted := false
 	for {
 		s.cacheMu.Lock()
 		if s.pending[key] && s.leases[key] > 0 {
@@ -853,11 +887,10 @@ func (s *Service) acquire(ctx context.Context, cfg model.Config, raw, key string
 		var files []model.Artifact
 		var err error
 		var canonicalHit *model.CacheEntry
+		var restartKey string
+		var restartCfg model.Config
 
 		for attempt := range 2 {
-			if attempt > 0 {
-				cfg = s.st.Config()
-			}
 			files = nil
 			result, err = resolveFn(ctx, cfg, raw)
 			if err != nil {
@@ -929,9 +962,40 @@ func (s *Service) acquire(ctx context.Context, cfg model.Config, raw, key string
 			}
 			if attempt == 0 && result.Extraction == nil && ctx.Err() == nil && media.IsRetryable(err) {
 				slog.Warn("媒体处理失败，尝试重新解析并获取新节点", "platform", result.Platform, "reason", safeError(err))
+				latest := s.st.Config()
+				oldIdentity := parserCacheKey(result.Platform, raw, cfg)
+				newIdentity := parserCacheKey(result.Platform, raw, latest)
+				if newIdentity == oldIdentity {
+					cfg = latest
+					continue
+				}
+				if !restarted {
+					restartKey = newIdentity
+					restartCfg = latest
+					break
+				}
 				continue
 			}
 			break
+		}
+
+		if restartKey != "" {
+			s.cacheMu.Lock()
+			if cleanupErr := s.media.Remove(key); cleanupErr != nil {
+				s.pending[key] = true
+				s.lastCleanupError = cleanupErr.Error()
+			}
+			s.leases[key]--
+			if s.leases[key] <= 0 {
+				delete(s.leases, key)
+			}
+			delete(s.flights, key)
+			close(f.done)
+			s.cacheMu.Unlock()
+			cfg = restartCfg
+			key = restartKey
+			restarted = true
+			continue
 		}
 
 		if canonicalHit != nil {
@@ -1003,15 +1067,29 @@ func (s *Service) filesExist(e *model.CacheEntry) bool {
 
 func (s *Service) release(key string) {
 	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
 	s.leases[key]--
+	changed := false
 	if s.leases[key] <= 0 {
 		delete(s.leases, key)
 		if s.pending[key] {
 			if err := s.removeLocked(key); err != nil {
 				s.lastCleanupError = err.Error()
+			} else {
+				changed = true
 			}
 		}
+		if s.evictBudgetPending && s.media != nil {
+			if evicted, _, evErr := s.evictToDiskBudgetLocked(s.st.Config().Media.MaxDiskBytes); evErr != nil {
+				slog.Warn("释放租约后恢复磁盘配额淘汰失败", "error", evErr)
+			} else if evicted > 0 {
+				changed = true
+			}
+		}
+	}
+	s.cacheMu.Unlock()
+	if changed && s.ctx.Err() == nil {
+		s.emitEvent("cache.changed", nil)
+		s.emitEvent("status.patch", nil)
 	}
 }
 
@@ -1029,6 +1107,7 @@ func (s *Service) removeLocked(key string) error {
 func (s *Service) Cleanup(all bool) error {
 	s.pruneCooldowns()
 	changed := false
+	tasksPruned := false
 	err := func() error {
 		s.cacheMu.Lock()
 		defer s.cacheMu.Unlock()
@@ -1096,8 +1175,17 @@ func (s *Service) Cleanup(all bool) error {
 				}
 			}
 		}
-		if err := s.st.PruneRecords(now); err != nil {
+		if !all && s.evictBudgetPending && s.media != nil {
+			if evicted, _, evErr := s.evictToDiskBudgetLocked(s.st.Config().Media.MaxDiskBytes); evErr != nil {
+				errs = append(errs, evErr)
+			} else if evicted > 0 {
+				changed = true
+			}
+		}
+		if pruned, err := s.st.PruneRecords(now); err != nil {
 			errs = append(errs, err)
+		} else if pruned > 0 {
+			tasksPruned = true
 		}
 		if len(errs) > 0 {
 			s.lastCleanupError = errors.Join(errs...).Error()
@@ -1109,6 +1197,9 @@ func (s *Service) Cleanup(all bool) error {
 	if changed && s.ctx.Err() == nil {
 		s.emitEvent("cache.changed", nil)
 		s.emitEvent("status.patch", nil)
+	}
+	if tasksPruned && s.ctx.Err() == nil {
+		s.emitEvent("tasks.changed", nil)
 	}
 	return err
 }

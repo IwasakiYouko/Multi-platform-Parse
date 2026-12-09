@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,10 +30,14 @@ func TestQueuedTaskUsesLatestConfigAndCookieChangeInvalidatesCache(t *testing.T)
 	releaseFirst := make(chan struct{})
 	secondDone := make(chan model.Config, 1)
 
-	s.resolve = func(_ context.Context, c model.Config, raw string) (*model.ParseResult, error) {
+	s.resolve = func(ctx context.Context, c model.Config, raw string) (*model.ParseResult, error) {
 		if strings.Contains(raw, "BV1First0001") {
 			close(firstStarted)
-			<-releaseFirst
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		} else {
 			secondDone <- c
 		}
@@ -51,7 +56,11 @@ func TestQueuedTaskUsesLatestConfigAndCookieChangeInvalidatesCache(t *testing.T)
 	if _, err := s.Submit(context.Background(), model.Target{}, "https://www.bilibili.com/video/BV1First0001"); err != nil {
 		t.Fatal(err)
 	}
-	<-firstStarted
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first task to enter resolver")
+	}
 
 	// Queue second task BEFORE updating config.
 	if _, err := s.Submit(context.Background(), model.Target{}, "https://www.bilibili.com/video/BV1Second002"); err != nil {
@@ -174,7 +183,7 @@ func TestMaxDiskBytesShrinkEvictsOldestCacheEntriesImmediately(t *testing.T) {
 	}
 }
 
-func TestMediaManagerReconfigureWakesBlockedConcurrencyWaiter(t *testing.T) {
+func TestJobsServiceReconfigureWakesBlockedConcurrencyWaiter(t *testing.T) {
 	root := t.TempDir()
 	st, err := store.Open(filepath.Join(root, "data"))
 	if err != nil {
@@ -190,21 +199,28 @@ func TestMediaManagerReconfigureWakesBlockedConcurrencyWaiter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.SetConfigFunc(st.Config)
 
-	// Occupy the single download slot by calling Prepare with a blocking server or testing via Service.
 	s := New(st, m, nil)
 	defer s.Close()
 
 	var started atomic.Int32
 	gate := make(chan struct{})
 	secondEntered := make(chan struct{})
-	s.resolve = func(_ context.Context, _ model.Config, raw string) (*model.ParseResult, error) {
+	secondWaiting := make(chan struct{})
+	var waitOnce sync.Once
+	s.onSlotWait = func() {
+		waitOnce.Do(func() { close(secondWaiting) })
+	}
+	s.resolve = func(ctx context.Context, _ model.Config, raw string) (*model.ParseResult, error) {
 		n := started.Add(1)
 		if n == 2 {
 			close(secondEntered)
 		}
-		<-gate
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		return &model.ParseResult{Platform: "bilibili", SourceURL: raw, Title: "t", Type: "article", Content: "c"}, nil
 	}
 	s.prepare = func(_ context.Context, _ model.Config, _ model.ParseResult, _ string) ([]model.Artifact, error) {
@@ -217,8 +233,12 @@ func TestMediaManagerReconfigureWakesBlockedConcurrencyWaiter(t *testing.T) {
 	if _, err = s.Submit(context.Background(), model.Target{}, "https://www.bilibili.com/video/BV1Conc00002"); err != nil {
 		t.Fatal(err)
 	}
-	// Give worker 1 a moment to occupy slot 1; worker 2 should be blocked.
-	time.Sleep(80 * time.Millisecond)
+	// Wait deterministically until the second worker actually blocks in takeSlot().
+	select {
+	case <-secondWaiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second worker to block on concurrency slot")
+	}
 	select {
 	case <-secondEntered:
 		t.Fatal("second task should have been blocked at concurrency=1")

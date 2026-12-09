@@ -29,7 +29,7 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request, a store.Session, to
 		s.handleLock(w, r, token)
 		return
 	case path == "/api/events" && method == http.MethodGet:
-		s.handleEvents(w, r, a)
+		s.handleEvents(w, r, a, token)
 		return
 
 	case path == "/api/config" && method == http.MethodGet:
@@ -39,26 +39,26 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request, a store.Session, to
 		s.handleConfigState(w, r, a)
 		return
 	case path == "/api/config" && method == http.MethodPut:
-		s.handleConfigPut(w, r, a)
+		s.handleConfigPut(w, r, a, token)
 		return
 	case path == "/api/config/history" && method == http.MethodGet:
 		s.handleConfigHistory(w, r)
 		return
 	case strings.HasPrefix(path, "/api/config/rollback/") && method == http.MethodPost:
-		s.handleConfigRollback(w, r, a, strings.TrimPrefix(path, "/api/config/rollback/"))
+		s.handleConfigRollback(w, r, a, token, strings.TrimPrefix(path, "/api/config/rollback/"))
 		return
 	case path == "/api/config/platforms/bulk" && method == http.MethodPost:
 		s.handlePlatformsBulk(w, r, a)
 		return
 	case strings.HasPrefix(path, "/api/config/platforms/") && method == http.MethodPatch:
-		s.handlePlatformPatch(w, r, a, strings.TrimPrefix(path, "/api/config/platforms/"))
+		s.handlePlatformPatch(w, r, a, token, strings.TrimPrefix(path, "/api/config/platforms/"))
 		return
 	case strings.HasPrefix(path, "/api/config/") && method == http.MethodPatch:
-		s.handleConfigPatchSection(w, r, a, strings.TrimPrefix(path, "/api/config/"))
+		s.handleConfigPatchSection(w, r, a, token, strings.TrimPrefix(path, "/api/config/"))
 		return
 
 	case path == "/api/onebot/token" && method == http.MethodPost:
-		s.handleOneBotTokenRotate(w, r, a)
+		s.handleOneBotTokenRotate(w, r, a, token)
 		return
 	case path == "/api/status" && method == http.MethodGet:
 		s.handleStatus(w, r)
@@ -85,10 +85,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request, a store.Session, to
 		s.handleBanDelete(w, r)
 		return
 	case path == "/api/proxy/test" && method == http.MethodPost:
-		s.handleProxyTest(w, r, a)
+		s.handleProxyTest(w, r, token)
 		return
 	case path == "/api/system/tls/reload" && method == http.MethodPost:
-		s.handleTLSReload(w, r, a)
+		s.handleTLSReload(w, r, token)
 		return
 	case path == "/api/cooldowns/clear" && method == http.MethodPost:
 		s.handleCooldownsClear(w, r)

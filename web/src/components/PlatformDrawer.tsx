@@ -25,38 +25,82 @@ export const PlatformDrawer: React.FC = () => {
 
   const [tplDraft, setTplDraft] = useState('');
   const [cookieDraft, setCookieDraft] = useState('');
-  const [preview, setPreview] = useState<TemplateRenderResponse | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    platformId: string;
+    data: TemplateRenderResponse | null;
+    loading: boolean;
+    failed: boolean;
+  }>({ platformId: '', data: null, loading: false, failed: false });
   const tplRef = useRef<HTMLTextAreaElement>(null);
   const tplTimerRef = useRef<number | null>(null);
   const previewSeqRef = useRef(0);
+  const drawerPlatformRef = useRef(drawerPlatformId);
+  const cookieDraftVersionRef = useRef(0);
+  const tplDirtyRef = useRef(false);
+  const tplEditSeqRef = useRef(0);
 
+  drawerPlatformRef.current = drawerPlatformId;
+
+  // Reset both drafts & invalidate pending cookie/preview associations when switching platforms or closing.
   useEffect(() => {
-    if (pol) {
-      setTplDraft(pol.message_template || '');
-      setCookieDraft(pol.cookie || '');
+    cookieDraftVersionRef.current += 1;
+    tplDirtyRef.current = false;
+    tplEditSeqRef.current += 1;
+    if (tplTimerRef.current) {
+      window.clearTimeout(tplTimerRef.current);
+      tplTimerRef.current = null;
     }
-  }, [drawerPlatformId, pol?.message_template, pol?.cookie]);
+    const curPol = config && drawerPlatformId ? config.platforms[drawerPlatformId] : undefined;
+    setTplDraft(curPol?.message_template || '');
+    setCookieDraft(curPol?.cookie || '');
+    setPreviewState({ platformId: drawerPlatformId, data: null, loading: Boolean(drawerPlatformId), failed: false });
+  }, [drawerPlatformId]);
+
+  // Independently sync saved template when it changes on the server without overwriting newer local edits.
+  useEffect(() => {
+    if (!drawerPlatformId || !pol || tplDirtyRef.current) return;
+    setTplDraft(pol.message_template || '');
+  }, [pol?.message_template]);
+
+  // Independently sync saved cookie when pol.cookie itself changes (never when template saves).
+  useEffect(() => {
+    if (!drawerPlatformId || !pol) return;
+    cookieDraftVersionRef.current += 1;
+    setCookieDraft(pol.cookie || '');
+  }, [pol?.cookie]);
 
   // Fetch single-source-of-truth preview from Go backend whenever template/cover/global flags change.
   useEffect(() => {
     if (!drawerPlatformId || !pol || !config) return;
+    const targetPlat = drawerPlatformId;
     const seq = ++previewSeqRef.current;
+    setPreviewState((prev) =>
+      prev.platformId === targetPlat
+        ? { ...prev, loading: true, failed: false }
+        : { platformId: targetPlat, data: null, loading: true, failed: false },
+    );
     const timer = window.setTimeout(async () => {
       try {
         const res = await apiRequest<TemplateRenderResponse>('/api/template/render', {
           method: 'POST',
           body: {
-            platform: drawerPlatformId,
+            platform: targetPlat,
             template_mode: pol.template_mode,
             template: pol.template_mode === 'custom' ? tplDraft : '',
             cover_mode: pol.cover_mode,
           },
         });
-        if (seq === previewSeqRef.current) {
-          setPreview(res);
+        if (seq === previewSeqRef.current && drawerPlatformRef.current === targetPlat) {
+          setPreviewState({ platformId: targetPlat, data: res, loading: false, failed: false });
         }
       } catch {
-        // ignore transient preview error
+        if (seq === previewSeqRef.current && drawerPlatformRef.current === targetPlat) {
+          setPreviewState((prev) =>
+            prev.platformId === targetPlat
+              ? { ...prev, loading: false, failed: true }
+              : { platformId: targetPlat, data: null, loading: false, failed: true },
+          );
+        }
       }
     }, 140);
     return () => window.clearTimeout(timer);
@@ -65,6 +109,7 @@ export const PlatformDrawer: React.FC = () => {
     pol?.template_mode,
     pol?.cover_mode,
     tplDraft,
+    config?.media.auto_download,
     config?.media.show_cover,
     config?.media.show_info,
     config?.media.clean_url,
@@ -87,21 +132,33 @@ export const PlatformDrawer: React.FC = () => {
   const hasSavedCookie = pol.cookie === SECRET_SENTINEL;
   const cookieDirty = cookieDraft !== (pol.cookie || '');
 
-  const commitTemplate = (nextVal: string) => {
+  const commitTemplate = async (nextVal: string, editSeq?: number) => {
     if (tplTimerRef.current) {
       window.clearTimeout(tplTimerRef.current);
       tplTimerRef.current = null;
     }
     if (pol.template_mode === 'custom' && !nextVal.trim()) return;
-    if (nextVal === (pol.message_template || '')) return;
-    void patchPlatform(drawerPlatformId, { message_template: nextVal }, `plat.${drawerPlatformId}.tpl`);
+    if (nextVal === (pol.message_template || '')) {
+      if (editSeq === undefined || editSeq === tplEditSeqRef.current) {
+        tplDirtyRef.current = false;
+      }
+      return;
+    }
+    const targetPlat = drawerPlatformId;
+    const seq = editSeq ?? tplEditSeqRef.current;
+    const res = await patchPlatform(targetPlat, { message_template: nextVal }, `plat.${targetPlat}.tpl`);
+    if (res && drawerPlatformRef.current === targetPlat && tplEditSeqRef.current === seq) {
+      tplDirtyRef.current = false;
+    }
   };
 
   const handleTplChange = (nextVal: string) => {
+    tplDirtyRef.current = true;
+    const seq = ++tplEditSeqRef.current;
     setTplDraft(nextVal);
     if (tplTimerRef.current) window.clearTimeout(tplTimerRef.current);
     if (nextVal.trim()) {
-      tplTimerRef.current = window.setTimeout(() => commitTemplate(nextVal), 650);
+      tplTimerRef.current = window.setTimeout(() => void commitTemplate(nextVal, seq), 650);
     }
   };
 
@@ -136,18 +193,25 @@ export const PlatformDrawer: React.FC = () => {
   };
 
   const handleApplyCookie = async () => {
-    const res = await patchPlatform(drawerPlatformId, { cookie: cookieDraft }, `plat.${drawerPlatformId}.cookie`);
-    if (res) {
-      setCookieDraft(res.config.platforms[drawerPlatformId]?.cookie || '');
+    const targetPlat = drawerPlatformId;
+    const submittedVersion = cookieDraftVersionRef.current;
+    const submittedVal = cookieDraft;
+    const res = await patchPlatform(targetPlat, { cookie: submittedVal }, `plat.${targetPlat}.cookie`);
+    if (res && drawerPlatformRef.current === targetPlat && cookieDraftVersionRef.current === submittedVersion) {
+      setCookieDraft(res.config.platforms[targetPlat]?.cookie || '');
     }
   };
 
   const handleClearCookie = async () => {
-    const res = await patchPlatform(drawerPlatformId, { cookie: '' }, `plat.${drawerPlatformId}.cookie`);
-    if (res) {
+    const targetPlat = drawerPlatformId;
+    const submittedVersion = cookieDraftVersionRef.current;
+    const res = await patchPlatform(targetPlat, { cookie: '' }, `plat.${targetPlat}.cookie`);
+    if (res && drawerPlatformRef.current === targetPlat && cookieDraftVersionRef.current === submittedVersion) {
       setCookieDraft('');
     }
   };
+
+  const currentPreview = previewState.platformId === drawerPlatformId ? previewState.data : null;
 
   return (
     <>
@@ -294,26 +358,38 @@ export const PlatformDrawer: React.FC = () => {
             </div>
           ) : null}
 
-          <QQPreview
-            headerTitle={`${meta.name} QQ NT 双消息投递实时预览（Go 引擎渲染）`}
-            headerRight={
-              pol.template_mode === 'inherit'
-                ? '继承全局'
-                : pol.template_mode === 'custom'
-                  ? '专属定制'
-                  : '无文本模式'
-            }
-            renderedText={preview?.rendered ?? ''}
-            showCover={preview?.show_cover ?? false}
-            groupReply={config.policy.group_reply}
-            emptyHint="（仅发送图片/视频媒体，不附带文本消息块）"
-            message2Mode={preview?.message2_mode ?? 'none'}
-            visualItems={preview?.visual_items ?? 0}
-            platformLabel={meta.name}
-            authorLabel={preview?.sample_author || '示例创作者'}
-            fullTextForward={preview?.full_text_forward}
-            forwardChunks={preview?.forward_text_chunks}
-          />
+          {currentPreview ? (
+            <QQPreview
+              headerTitle={`${meta.name} QQ NT 双消息投递实时预览（Go 引擎渲染）`}
+              headerRight={
+                pol.template_mode === 'inherit'
+                  ? '继承全局'
+                  : pol.template_mode === 'custom'
+                    ? '专属定制'
+                    : '无文本模式'
+              }
+              renderedText={currentPreview.rendered ?? ''}
+              showCover={currentPreview.show_cover ?? false}
+              groupReply={config.policy.group_reply}
+              emptyHint="（仅发送图片/视频媒体，不附带文本消息块）"
+              message2Mode={currentPreview.message2_mode ?? 'none'}
+              visualItems={currentPreview.visual_items ?? 0}
+              platformLabel={meta.name}
+              authorLabel={currentPreview.sample_author || '示例创作者'}
+              fullTextForward={currentPreview.full_text_forward}
+              forwardChunks={currentPreview.forward_text_chunks ?? []}
+            />
+          ) : (
+            <div className="chat-preview-box">
+              <div className="chat-preview-header">
+                <span>{meta.name} QQ NT 双消息投递实时预览（Go 引擎渲染）</span>
+                <span>{previewState.failed ? '预览暂不可用' : '渲染中…'}</span>
+              </div>
+              <div className="muted text-xs" style={{ padding: '16px 12px' }}>
+                {previewState.failed ? '无法获取该平台实时渲染结果，请稍后重试。' : `正在加载 ${meta.name} 的实时渲染预览…`}
+              </div>
+            </div>
+          )}
 
           <InstantText
             label="自定义拒绝提示词（可选）"
@@ -342,7 +418,10 @@ export const PlatformDrawer: React.FC = () => {
               rows={3}
               className="mono text-xs"
               value={cookieDraft}
-              onChange={(e) => setCookieDraft(e.target.value)}
+              onChange={(e) => {
+                cookieDraftVersionRef.current += 1;
+                setCookieDraft(e.target.value);
+              }}
               placeholder="粘贴 Header 或 Netscape 格式 Cookie；保存后立即生效并自动清理该平台旧缓存"
             />
             <div className="row-between">

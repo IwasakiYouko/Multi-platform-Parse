@@ -63,21 +63,21 @@ func sensitive(old, c model.Config) bool {
 	return false
 }
 
-func parseExpectedRevision(r *http.Request) int64 {
-	raw := strings.TrimSpace(r.Header.Get("X-Config-Revision"))
-	if raw == "" {
-		raw = strings.TrimSpace(r.Header.Get("If-Match"))
+func parseExpectedRevision(r *http.Request) (int64, error) {
+	header := strings.TrimSpace(r.Header.Get("X-Config-Revision"))
+	if header == "" {
+		header = strings.TrimSpace(r.Header.Get("If-Match"))
 	}
-	raw = strings.TrimPrefix(raw, "W/")
+	if header == "" {
+		return 0, nil
+	}
+	raw := strings.TrimPrefix(header, "W/")
 	raw = strings.Trim(raw, `"`)
-	if raw == "" {
-		return 0
-	}
 	rev, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || rev < 0 {
-		return 0
+	if err != nil || rev <= 0 {
+		return 0, errors.New("无效的配置版本号，X-Config-Revision 须为正整数")
 	}
-	return rev
+	return rev, nil
 }
 
 func checkSelfLockout(r *http.Request, next model.Config, force bool) error {
@@ -94,7 +94,7 @@ func checkSelfLockout(r *http.Request, next model.Config, force bool) error {
 	return nil
 }
 
-func computeRedirectURL(r *http.Request, old, next model.Config) string {
+func computeRedirectURL(r *http.Request, old, next model.Config, boundListen string) string {
 	if r == nil {
 		return ""
 	}
@@ -118,7 +118,13 @@ func computeRedirectURL(r *http.Request, old, next model.Config) string {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	return fmt.Sprintf("%s://%s/", scheme, net.JoinHostPort(host, strconv.Itoa(next.Server.Port)))
+	port := strconv.Itoa(next.Server.Port)
+	if boundListen != "" {
+		if _, bp, err := net.SplitHostPort(boundListen); err == nil && bp != "" {
+			port = bp
+		}
+	}
+	return fmt.Sprintf("%s://%s/", scheme, net.JoinHostPort(host, port))
 }
 
 func summarizeConfigDiff(old, next model.Config) string {
@@ -214,7 +220,11 @@ func (s *Server) applyConfigWithMeta(r *http.Request, c model.Config, expectedRe
 	if effects == nil {
 		effects = []string{}
 	}
-	redirectURL := computeRedirectURL(r, old, c)
+	boundListen := ""
+	if s.hooks.ListenAddr != nil {
+		boundListen = s.hooks.ListenAddr()
+	}
+	redirectURL := computeRedirectURL(r, old, c, boundListen)
 	redactedFresh := redacted(s.st.Config())
 	s.PublishEvent("config.updated", map[string]any{
 		"revision": nextRev,
@@ -272,19 +282,23 @@ func (s *Server) handleConfigState(w http.ResponseWriter, r *http.Request, a sto
 	})
 }
 
-func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request, a store.Session) {
+func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request, a store.Session, token string) {
 	var c model.Config
 	if err := decode(w, r, &c); err != nil {
 		failure(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	expectedRev := parseExpectedRevision(r)
+	expectedRev, err := parseExpectedRevision(r)
+	if err != nil {
+		failure(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
 	old := s.st.Config()
 	restoreSecrets(&c, old)
-	if sensitive(old, c) && !s.requireElevation(w, r, a, "") {
+	if sensitive(old, c) && !s.requireElevation(w, r, token, "") {
 		return
 	}
 	if !reflect.DeepEqual(old.Server, c.Server) {
@@ -301,8 +315,12 @@ func (s *Server) handleConfigPut(w http.ResponseWriter, r *http.Request, a store
 	s.replyConfigApplied(w, rev, effects, redirectURL)
 }
 
-func (s *Server) handleConfigPatchSection(w http.ResponseWriter, r *http.Request, a store.Session, section string) {
-	expectedRev := parseExpectedRevision(r)
+func (s *Server) handleConfigPatchSection(w http.ResponseWriter, r *http.Request, a store.Session, token, section string) {
+	expectedRev, err := parseExpectedRevision(r)
+	if err != nil {
+		failure(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	force := r.URL.Query().Get("force") == "1"
 
 	s.changeMu.Lock()
@@ -559,7 +577,7 @@ func (s *Server) handleConfigPatchSection(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if sensitive(old, next) && !s.requireElevation(w, r, a, "") {
+	if sensitive(old, next) && !s.requireElevation(w, r, token, "") {
 		return
 	}
 	if section == "server" {
@@ -576,7 +594,7 @@ func (s *Server) handleConfigPatchSection(w http.ResponseWriter, r *http.Request
 	s.replyConfigApplied(w, rev, effects, redirectURL)
 }
 
-func (s *Server) handlePlatformPatch(w http.ResponseWriter, r *http.Request, a store.Session, id string) {
+func (s *Server) handlePlatformPatch(w http.ResponseWriter, r *http.Request, a store.Session, token, id string) {
 	meta, ok := model.PlatformByID(id)
 	if !ok {
 		failure(w, http.StatusNotFound, "未知平台")
@@ -597,7 +615,11 @@ func (s *Server) handlePlatformPatch(w http.ResponseWriter, r *http.Request, a s
 		failure(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	expectedRev := parseExpectedRevision(r)
+	expectedRev, err := parseExpectedRevision(r)
+	if err != nil {
+		failure(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
 	old := s.st.Config()
@@ -632,7 +654,7 @@ func (s *Server) handlePlatformPatch(w http.ResponseWriter, r *http.Request, a s
 	}
 	next.Platforms[id] = pol
 	restoreSecrets(&next, old)
-	if sensitive(old, next) && !s.requireElevation(w, r, a, "") {
+	if sensitive(old, next) && !s.requireElevation(w, r, token, "") {
 		return
 	}
 	summary := "更新平台[" + meta.Name + "]"
@@ -656,7 +678,11 @@ func (s *Server) handlePlatformsBulk(w http.ResponseWriter, r *http.Request, a s
 		failure(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	expectedRev := parseExpectedRevision(r)
+	expectedRev, err := parseExpectedRevision(r)
+	if err != nil {
+		failure(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	s.changeMu.Lock()
 	defer s.changeMu.Unlock()
 	next := s.st.Config()
@@ -713,7 +739,7 @@ func (s *Server) handleConfigHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request, a store.Session, revStr string) {
+func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request, a store.Session, token, revStr string) {
 	targetRev, err := strconv.ParseInt(strings.TrimSpace(revStr), 10, 64)
 	if err != nil || targetRev < 1 {
 		failure(w, http.StatusBadRequest, "无效的历史版本号")
@@ -732,7 +758,7 @@ func (s *Server) handleConfigRollback(w http.ResponseWriter, r *http.Request, a 
 		return
 	}
 	old := s.st.Config()
-	if sensitive(old, snapshot) && !s.requireElevation(w, r, a, "") {
+	if sensitive(old, snapshot) && !s.requireElevation(w, r, token, "") {
 		return
 	}
 	if !reflect.DeepEqual(old.Server, snapshot.Server) {

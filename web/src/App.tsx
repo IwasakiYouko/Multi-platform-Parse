@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ForcePasswordScreen, LoginScreen } from './components/AuthScreens';
 import { HistoryDrawer } from './components/HistoryDrawer';
 import { PlatformDrawer } from './components/PlatformDrawer';
@@ -27,6 +27,14 @@ const ToastRoot: React.FC = () => {
 
 const ConsoleRouter: React.FC = () => {
   const { booting, me, route, setDrawerPlatformId, setHistoryOpen, cancelSudoPrompt, sudoPrompt } = useApp();
+  const backgroundRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = backgroundRef.current;
+    if (el && 'inert' in el) {
+      (el as HTMLElement & { inert: boolean }).inert = sudoPrompt.open;
+    }
+  }, [sudoPrompt.open]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -89,9 +97,11 @@ const ConsoleRouter: React.FC = () => {
   return (
     <>
       <ToastRoot />
-      <Shell>{renderPage()}</Shell>
-      <PlatformDrawer />
-      <HistoryDrawer />
+      <div ref={backgroundRef} aria-hidden={sudoPrompt.open || undefined}>
+        <Shell>{renderPage()}</Shell>
+        <PlatformDrawer />
+        <HistoryDrawer />
+      </div>
       <SudoModal />
     </>
   );

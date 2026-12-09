@@ -22,6 +22,7 @@ import (
 
 type Hooks struct {
 	Status              func() any
+	ListenAddr          func() string
 	PrepareConfig       func(old, new model.Config) (apply func(), discard func(), err error)
 	ConfigChanged       func(old, new model.Config)
 	ConfigChangedReport func(old, new model.Config) []string

@@ -14,6 +14,7 @@ import {
   Settings,
   Sun,
   Unlock,
+  X,
   Zap,
 } from 'lucide-react';
 import { useApp } from '../store/AppContext';
@@ -37,6 +38,8 @@ export const Shell: React.FC<{ children: React.ReactNode }> = ({ children }) => 
     requestSudoUnlock,
     lockSudo,
     lastEffect,
+    redirectBannerUrl,
+    clearRedirectBanner,
     setHistoryOpen,
     refreshAll,
     logout,
@@ -216,7 +219,33 @@ export const Shell: React.FC<{ children: React.ReactNode }> = ({ children }) => 
           </div>
         </header>
 
-        <main className="page-content">{children}</main>
+        <main className="page-content">
+          {redirectBannerUrl ? (
+            <div className="alert alert-warn row-between" style={{ marginBottom: 14 }}>
+              <span>
+                服务入口地址已切换，后续配置修改请在新地址操作：
+                <a href={redirectBannerUrl} className="qq-link mono" style={{ marginLeft: 6 }}>
+                  {redirectBannerUrl}
+                </a>
+              </span>
+              <div className="row-gap-sm">
+                <a href={redirectBannerUrl} className="btn btn-primary btn-xs">
+                  前往新入口
+                </a>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={clearRedirectBanner}
+                  aria-label="关闭入口切换提示"
+                  title="关闭提示"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {children}
+        </main>
       </div>
     </div>
   );

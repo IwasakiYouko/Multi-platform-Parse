@@ -38,6 +38,7 @@ type Manager struct {
 	transcodes int
 	changed    chan struct{}
 	config     func() model.Config
+	limits     func() (downloadConcurrency, transcodeConcurrency int, maxDiskBytes int64)
 }
 type preparation struct {
 	manager      *Manager
@@ -105,6 +106,14 @@ func (m *Manager) SetConfigFunc(fn func() model.Config) {
 	m.mu.Unlock()
 }
 
+// SetLimitsFunc attaches a lightweight scalar provider for concurrency limits and
+// disk quota so hot paths like per-chunk claim() avoid cloning the full config.
+func (m *Manager) SetLimitsFunc(fn func() (downloadConcurrency, transcodeConcurrency int, maxDiskBytes int64)) {
+	m.mu.Lock()
+	m.limits = fn
+	m.mu.Unlock()
+}
+
 // Reconfigure wakes goroutines waiting on download/transcode concurrency slots.
 func (m *Manager) Reconfigure() {
 	m.mu.Lock()
@@ -114,6 +123,15 @@ func (m *Manager) Reconfigure() {
 }
 
 func (m *Manager) liveLimit(transcode bool, fallback int) int {
+	if m.limits != nil {
+		dl, tc, _ := m.limits()
+		if transcode && tc >= 1 {
+			return tc
+		}
+		if !transcode && dl >= 1 {
+			return dl
+		}
+	}
 	if m.config != nil {
 		cfg := m.config()
 		if transcode && cfg.Media.TranscodeConcurrency >= 1 {
@@ -127,6 +145,11 @@ func (m *Manager) liveLimit(transcode bool, fallback int) int {
 }
 
 func (m *Manager) liveMaxDiskBytes(fallback int64) int64 {
+	if m.limits != nil {
+		if _, _, v := m.limits(); v >= 1024 {
+			return v
+		}
+	}
 	if m.config != nil {
 		if v := m.config().Media.MaxDiskBytes; v >= 1024 {
 			return v
