@@ -79,6 +79,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## 前端管理控制台组件
+
+内置管理控制台（`web/` 编译并嵌入至 `internal/ui/dist/`）使用以下开源组件，均遵循各自原始许可证：
+
+- **React / React DOM**（MIT License，Copyright (c) Meta Platforms, Inc. and affiliates.）
+- **Lucide Icons (`lucide-react`)**（ISC / MIT License，Copyright (c) Lucide Contributors / Cole Bemis）
+- **Vite / `@vitejs/plugin-react` / TypeScript**（构建期工具链，MIT / Apache-2.0 License，不随最终运行时镜像分发）
+
 ## Go 与系统依赖
 
 Go 模块的精确版本见 `go.mod`、`go.sum`，包括 goquery、Gorilla WebSocket、html-to-markdown、tls-client/fhttp、modernc SQLite、golang.org/x 系列及传递依赖。各模块许可随原始模块分发，并由构建工具收集到镜像文档目录 `/usr/local/share/doc/multiparse/`。

@@ -7,7 +7,7 @@ Go 主程序的多平台链接解析工具。接收 NapCat 的 OneBot v11 反向
 
 除保留原生实现的哔哩哔哩（含 WBI 签名回退）外，其余平台（含抖音移动端设备池与日常回退）以 ParseHub **2.3.15** 为迁移基线。YouTube、Facebook、Snapchat 由 Go 调用固定版本的 yt-dlp/EJS/Deno；其他平台使用原生 Go 适配器，不需要部署外部服务。FFmpeg/ffprobe 负责本地媒体处理；运行镜像基于 **Alpine Linux (`alpine:3.24`)** 单容器构建，面向 **Linux amd64**，默认使用 Docker Engine 的 **host 网络**。
 
-**v2.2.0 在双消息投递架构基础上实现全链路 24 平台零追踪标准直链净化（小红书默认输出 100% 零参数 `/explore/{id}`、小黑盒 API 分享外壳解包、知乎/视频号/贴吧/微博/豆瓣/YouTube 等全量归一）、默认 1080p 原画无损直传（`-c:v copy`）、纯 Go WebP 超长截图原尺寸保真、超长单图/无图文章自动追加消息 2 长文合并转发阅读卡，以及全新升级的 QQ NT 高保真仿真与直链净化对比控制台。从旧版升级只需保留 `app-data` 数据卷并更新镜像标签，配置将自动平滑迁移。**
+**v2.3.0 全面重构管理后台为 Vite + React + TypeScript 嵌入式控制台，并打通全链路「参数修改即时生效」热更新引擎：支持领域级 `PATCH` 即时生效与回执反馈、10 分钟 Sudo 短期安全提权、SSE 实时事件推送、最近 25 次加密配置快照与一键回滚、调低磁盘上限自动 LRU 淘汰旧缓存、修改 Cookie 自动失效旧缓存、并发上限调高即时唤醒等待任务、TLS 证书原地热重载与防自锁预检。从旧版升级只需保留 `app-data` 数据卷并更新镜像标签，数据库与配置将自动平滑迁移。**
 
 ## 快速开始：使用 GitHub Release
 
@@ -17,13 +17,13 @@ Release 提供由 GitHub Actions 构建的单容器 Alpine 镜像归档，无需
 mkdir -p multiparse/certs
 cd multiparse
 
-RELEASE=https://github.com/IwasakiYouko/Multi-platform-Parse/releases/download/v2.2.0
-for file in compose.yaml alpine-packages.txt multi-platform-parse-v2.2.0-linux-amd64.tar.gz SHA256SUMS; do
+RELEASE=https://github.com/IwasakiYouko/Multi-platform-Parse/releases/download/v2.3.0
+for file in compose.yaml alpine-packages.txt multi-platform-parse-v2.3.0-linux-amd64.tar.gz SHA256SUMS; do
   curl --fail --location --remote-name "$RELEASE/$file"
 done
 curl --fail --location --output .env.example "$RELEASE/default.env.example"
 sha256sum --check SHA256SUMS
-docker load --input multi-platform-parse-v2.2.0-linux-amd64.tar.gz
+docker load --input multi-platform-parse-v2.3.0-linux-amd64.tar.gz
 cp .env.example .env
 docker compose up -d --wait
 ```
@@ -52,7 +52,7 @@ name: multiparse
 
 services:
   app:
-    image: ghcr.io/iwasakiyouko/multi-platform-parse:${IMAGE_TAG:-2.2.0}
+    image: ghcr.io/iwasakiyouko/multi-platform-parse:${IMAGE_TAG:-2.3.0}
     network_mode: host
     restart: unless-stopped
     init: true
@@ -88,7 +88,7 @@ volumes:
   media:
 ```
 
-**从旧版升级至 v2.2.0**：先停止旧版服务（`docker compose down --remove-orphans`，**切勿加 `-v`**），使用新版 `compose.yaml` 与 `IMAGE_TAG=2.2.0` 执行 `docker compose up -d --wait`。启动时程序会自动迁移配置架构版本并保留既有自定义策略（已有部署若希望开启 1080p 直传，可在面板「媒体与网络代理」将画质切换为 `1080p`）。
+**从旧版升级至 v2.3.0**：先停止旧版服务（`docker compose down --remove-orphans`，**切勿加 `-v`**），使用新版 `compose.yaml` 与 `IMAGE_TAG=2.3.0` 执行 `docker compose up -d --wait`。启动时程序会自动迁移数据库表与配置架构并保留既有自定义策略。
 
 ### 可选添加项
 
@@ -99,7 +99,7 @@ volumes:
 写入与 Compose 同目录的 `.env`：
 
 ```dotenv
-IMAGE_TAG=2.2.0
+IMAGE_TAG=2.3.0
 LISTEN_ADDR=::
 START_PORT=10492
 EXTERNAL_URL=
@@ -140,7 +140,7 @@ volumes:
 镜像地址：
 
 ```text
-ghcr.io/iwasakiyouko/multi-platform-parse:2.2.0
+ghcr.io/iwasakiyouko/multi-platform-parse:2.3.0
 ```
 
 本仓库镜像已公开，可匿名拉取。Release 的环境变量附件使用 `default.env.example` 名称，快速开始命令将其保存为本地 `.env.example` 后校验和使用。
@@ -270,16 +270,23 @@ console.log(await response.json());
 | 接口 | 用途 / 约束 |
 |---|---|
 | `GET /api/status` | 实际监听地址、OneBot 状态、任务与缓存统计 |
-| `GET /api/config` | 读取脱敏完整配置 |
-| `PUT /api/config` | 提交完整配置；仅修改监听、安全封禁、代理凭据、TLS 等高危字段时要求 `X-Current-Password` |
+| `GET /api/events` | SSE 实时事件流（配置同步、任务更新、缓存/封禁/Bot 变动） |
+| `GET /api/config` / `GET /api/config/state` | 读取脱敏完整配置及当前版本号 `revision` |
+| `PATCH /api/config/{section}` / `PATCH /api/config/platforms/{id}` | 领域级增量即时生效（支持 `X-Config-Revision` 乐观锁与生效回执） |
+| `PUT /api/config` | 全量配置替换（向后兼容及配置导入） |
+| `GET /api/config/history` / `POST /api/config/rollback/{rev}` | 查询最近 25 次加密配置快照并一键回滚即时生效 |
+| `POST /api/auth/elevate` / `POST /api/auth/lock` | 10 分钟 Sudo 短期安全提权与手动锁定（敏感项免重复输密码） |
+| `POST /api/system/tls/reload` | 原地热重载磁盘上续签后的 TLS 证书与私钥（需提权与 CSRF） |
+| `POST /api/cooldowns/clear` | 立即清空已完成会话防刷屏冷却记录（需要 CSRF） |
 | `GET /api/platforms` | 平台 ID、域名与媒体类型 |
+| `POST /api/template/render` | 后端单一事实源模板与直链净化实时渲染（需要 CSRF） |
 | `POST /api/parse/preview` | 同步解析元信息与模板渲染预览（自动剥离请求头与凭据，需要 CSRF） |
 | `POST /api/parse` | 提交异步解析与媒体下载任务（需要 CSRF） |
 | `GET /api/tasks` | 查询异步任务状态 |
 | `GET /api/cache` | 查询当前有效缓存条目列表（含平台、标题、链接、文件数、体积与到期时间） |
-| `DELETE /api/cache?key=...` | 按缓存键精确删除单条缓存及关联媒体文件（需要 CSRF） |
+| `DELETE /api/cache/{key}` | 按缓存键精确删除单条缓存及关联媒体文件（兼容 `?key=...`，需要 CSRF） |
 | `POST /api/cache/clear` | `{all:false}` 清过期，`{all:true}` 清全部（需要 CSRF） |
-| `POST /api/proxy/test` | `{platform:"youtube"}` 测试选定平台的实际出口（需要 CSRF） |
+| `POST /api/proxy/test` | 测试已保存或候选代理配置对指定平台的实际出口连通性（需要 CSRF） |
 
 配置中的 `********` 表示保持已保存的秘密，显式空值才清除。面板支持导出脱敏配置 JSON 并在新环境安全导入回填（自动保留目标实例现有的加密凭据，不覆盖掩码字段），但导出文件不能替代包含密钥的完整数据卷备份。
 

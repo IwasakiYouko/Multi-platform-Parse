@@ -4,14 +4,16 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"path"
+	"strings"
 )
 
-//go:embed assets/*
-var assets embed.FS
+//go:embed all:dist
+var distFS embed.FS
 
-// Handler serves the local control panel. API routes belong to web.
+// Handler serves the compiled Vite + React control panel. API routes belong to web.
 func Handler() http.Handler {
-	root, err := fs.Sub(assets, "assets")
+	root, err := fs.Sub(distFS, "dist")
 	if err != nil {
 		panic(err)
 	}
@@ -22,7 +24,24 @@ func Handler() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if r.URL.Path != "/" && r.URL.Path != "/app.js" && r.URL.Path != "/style.css" {
+		p := r.URL.Path
+		cacheControl := "no-store"
+		if p == "/" {
+			// Serve index.html via FileServer root without exposing /index.html directly.
+		} else if strings.HasPrefix(p, "/assets/") {
+			name := strings.TrimPrefix(p, "/assets/")
+			if name == "" || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "." || name == ".." {
+				http.NotFound(w, r)
+				return
+			}
+			clean := path.Clean("assets/" + name)
+			info, statErr := fs.Stat(root, clean)
+			if statErr != nil || info.IsDir() {
+				http.NotFound(w, r)
+				return
+			}
+			cacheControl = "public, max-age=31536000, immutable"
+		} else {
 			http.NotFound(w, r)
 			return
 		}
@@ -30,7 +49,7 @@ func Handler() http.Handler {
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", cacheControl)
 		files.ServeHTTP(w, r)
 	})
 }

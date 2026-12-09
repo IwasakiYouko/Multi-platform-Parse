@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ func TestHandlerRejectsUnknownPathsAndMethods(t *testing.T) {
 		status       int
 	}{
 		{http.MethodGet, "/assets/", http.StatusNotFound},
+		{http.MethodGet, "/assets/does-not-exist.js", http.StatusNotFound},
 		{http.MethodGet, "/index.html", http.StatusNotFound},
 		{http.MethodGet, "/api/config", http.StatusNotFound},
 		{http.MethodGet, "/../handler.go", http.StatusNotFound},
@@ -37,5 +39,26 @@ func TestHandlerRejectsUnknownPathsAndMethods(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestHandlerServesBuiltViteAssetsWithImmutableCache(t *testing.T) {
+	handler := Handler()
+	entries, err := fs.ReadDir(distFS, "dist/assets")
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("dist/assets missing compiled Vite assets: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/"+entry.Name(), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("asset %s returned %d, want 200", entry.Name(), rec.Code)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+			t.Fatalf("asset %s missing immutable cache header: %q", entry.Name(), cc)
+		}
 	}
 }

@@ -11,3 +11,4 @@ initial-admin.txt
 runtime.json
 /release/
 __pycache__/
+/web/node_modules/

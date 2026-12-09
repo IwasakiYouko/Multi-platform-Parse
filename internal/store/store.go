@@ -22,13 +22,26 @@ import (
 	"multiparse/internal/model"
 )
 
+var (
+	ErrConfigConflict   = errors.New("配置已被其他会话更新，请刷新后重试")
+	ErrSnapshotNotFound = errors.New("指定的历史配置版本不存在")
+)
+
+type ConfigSnapshotMeta struct {
+	Revision  int64     `json:"revision"`
+	CreatedAt time.Time `json:"created_at"`
+	Actor     string    `json:"actor"`
+	Summary   string    `json:"summary"`
+}
+
 type Store struct {
-	db     *sql.DB
-	dir    string
-	aead   cipher.AEAD
-	mu     sync.RWMutex
-	cfg    model.Config
-	authMu sync.Mutex
+	db       *sql.DB
+	dir      string
+	aead     cipher.AEAD
+	mu       sync.RWMutex
+	cfg      model.Config
+	revision int64
+	authMu   sync.Mutex
 }
 
 func Open(dataDir string) (*Store, error) {
@@ -88,8 +101,9 @@ func Open(dataDir string) (*Store, error) {
 	fail := func(e error) (*Store, error) { db.Close(); return nil, e }
 	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
  CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS config_history(revision INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, actor TEXT NOT NULL, summary TEXT NOT NULL, payload BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL, password TEXT NOT NULL, must_change INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1);
- CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, version INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, version INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, elevated_until INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS bans(ip TEXT PRIMARY KEY, failures INTEGER NOT NULL, window_start INTEGER NOT NULL, banned_until INTEGER NOT NULL);
  DROP TABLE IF EXISTS cap_replays;
  CREATE TABLE IF NOT EXISTS cache(cache_key TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, payload BLOB NOT NULL);
@@ -100,6 +114,9 @@ func Open(dataDir string) (*Store, error) {
 	if err != nil {
 		return fail(err)
 	}
+	if err = ensureSessionsElevatedColumn(db); err != nil {
+		return fail(err)
+	}
 	if err = os.Chmod(filepath.Join(dir, "state.db"), 0600); err != nil {
 		return fail(err)
 	}
@@ -107,7 +124,7 @@ func Open(dataDir string) (*Store, error) {
 	err = db.QueryRow("SELECT payload FROM settings WHERE id=1").Scan(&encrypted)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.cfg = model.DefaultConfig()
-		if err = s.SaveConfig(s.cfg); err != nil {
+		if _, err = s.SaveConfigWithMeta(s.cfg, 0, "system", "初始化默认配置"); err != nil {
 			return fail(err)
 		}
 	} else if err != nil {
@@ -123,11 +140,64 @@ func Open(dataDir string) (*Store, error) {
 			return fail(e)
 		}
 		model.NormalizeConfig(&s.cfg)
+		var maxRev sql.NullInt64
+		if err = db.QueryRow("SELECT MAX(revision) FROM config_history").Scan(&maxRev); err != nil {
+			return fail(err)
+		}
+		if maxRev.Valid && maxRev.Int64 > 0 {
+			s.revision = maxRev.Int64
+		} else {
+			if seedPlain, se := json.Marshal(s.cfg); se == nil {
+				if seedEnc, ee := s.encrypt(seedPlain); ee == nil {
+					if res, ie := db.Exec("INSERT INTO config_history(created_at,actor,summary,payload) VALUES(?,?,?,?)", time.Now().Unix(), "system", "历史配置基线", seedEnc); ie == nil {
+						if id, le := res.LastInsertId(); le == nil && id > 0 {
+							s.revision = id
+						}
+					}
+				}
+			}
+			if s.revision == 0 {
+				s.revision = 1
+			}
+		}
 	}
 	if err = s.bootstrapAdmin(); err != nil {
 		return fail(err)
 	}
 	return s, nil
+}
+
+func ensureSessionsElevatedColumn(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(sessions)")
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "elevated_until" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasCol {
+		if _, err := db.Exec("ALTER TABLE sessions ADD COLUMN elevated_until INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (s *Store) encrypt(b []byte) ([]byte, error) {
 	nonce := make([]byte, s.aead.NonceSize())
@@ -153,6 +223,12 @@ func clone(c model.Config) model.Config {
 	return d
 }
 func (s *Store) Config() model.Config { s.mu.RLock(); defer s.mu.RUnlock(); return clone(s.cfg) }
+func (s *Store) ConfigWithRevision() (model.Config, int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return clone(s.cfg), s.revision
+}
+func (s *Store) Revision() int64 { s.mu.RLock(); defer s.mu.RUnlock(); return s.revision }
 func ValidateConfig(c model.Config) error {
 	if err := c.Validate(); err != nil {
 		return err
@@ -189,28 +265,54 @@ func ValidateConfig(c model.Config) error {
 	return nil
 }
 func (s *Store) SaveConfig(c model.Config) error {
+	_, err := s.SaveConfigWithMeta(c, 0, "system", "更新配置")
+	return err
+}
+
+func (s *Store) SaveConfigWithMeta(c model.Config, expectedRevision int64, actor, summary string) (int64, error) {
 	model.NormalizeConfig(&c)
 	if err := ValidateConfig(c); err != nil {
-		return err
+		return 0, err
 	}
 	c = clone(c)
 	plain, err := json.Marshal(c)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	enc, err := s.encrypt(plain)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "admin"
+	}
+	if strings.TrimSpace(summary) == "" {
+		summary = "更新配置"
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if expectedRevision > 0 && s.revision != expectedRevision {
+		return s.revision, ErrConfigConflict
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback()
 	if _, err = tx.Exec("INSERT INTO settings(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", enc); err != nil {
-		return err
+		return 0, err
+	}
+	res, err := tx.Exec("INSERT INTO config_history(created_at,actor,summary,payload) VALUES(?,?,?,?)", time.Now().Unix(), actor, summary, enc)
+	if err != nil {
+		return 0, err
+	}
+	nextRev, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	// Retain the most recent 25 encrypted snapshots.
+	if _, err = tx.Exec("DELETE FROM config_history WHERE revision NOT IN (SELECT revision FROM config_history ORDER BY revision DESC LIMIT 25)"); err != nil {
+		return 0, err
 	}
 	ttl := int64(time.Duration(c.Cache.TTLHours) * time.Hour / time.Second)
 	if s.cfg.Cache.TTLHours != c.Cache.TTLHours {
@@ -218,18 +320,63 @@ func (s *Store) SaveConfig(c model.Config) error {
 		now := time.Now().Unix()
 		for _, table := range []string{"cache", "tasks"} {
 			if _, err = tx.Exec("UPDATE "+table+" SET expires_at=CASE WHEN expires_at<created_at+? THEN MIN(expires_at,created_at+?) ELSE created_at+? END WHERE expires_at>? AND created_at+?>?", oldTTL, ttl, ttl, now, oldTTL, now); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
 	if c.Security.SessionHours < s.cfg.Security.SessionHours {
-		if _, err = tx.Exec("UPDATE sessions SET expires_at=MIN(expires_at,created_at+?)", int64(time.Duration(c.Security.SessionHours)*time.Hour/time.Second)); err != nil {
-			return err
+		if _, err = tx.Exec("UPDATE sessions SET expires_at=MIN(expires_at,created_at+?), elevated_until=MIN(elevated_until,MIN(expires_at,created_at+?))", int64(time.Duration(c.Security.SessionHours)*time.Hour/time.Second), int64(time.Duration(c.Security.SessionHours)*time.Hour/time.Second)); err != nil {
+			return 0, err
 		}
 	}
 	if err = tx.Commit(); err != nil {
-		return err
+		return 0, err
 	}
 	s.cfg = c
-	return nil
+	s.revision = nextRev
+	return nextRev, nil
+}
+
+func (s *Store) ListConfigHistory(limit int) ([]ConfigSnapshotMeta, error) {
+	if limit < 1 || limit > 50 {
+		limit = 20
+	}
+	rows, err := s.db.Query("SELECT revision,created_at,actor,summary FROM config_history ORDER BY revision DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ConfigSnapshotMeta{}
+	for rows.Next() {
+		var m ConfigSnapshotMeta
+		var ts int64
+		if err = rows.Scan(&m.Revision, &ts, &m.Actor, &m.Summary); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = time.Unix(ts, 0).UTC()
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetConfigSnapshot(revision int64) (model.Config, error) {
+	var enc []byte
+	err := s.db.QueryRow("SELECT payload FROM config_history WHERE revision=?", revision).Scan(&enc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Config{}, ErrSnapshotNotFound
+	}
+	if err != nil {
+		return model.Config{}, err
+	}
+	plain, err := s.decrypt(enc)
+	if err != nil {
+		return model.Config{}, fmt.Errorf("decrypt configuration snapshot: %w", err)
+	}
+	cfg := model.DefaultConfig()
+	cfg.SchemaVersion = 0
+	if err = json.Unmarshal(plain, &cfg); err != nil {
+		return model.Config{}, err
+	}
+	model.NormalizeConfig(&cfg)
+	return cfg, nil
 }

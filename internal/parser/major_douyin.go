@@ -405,6 +405,15 @@ func majorDouyinSelectDevice(ctx context.Context, c *http.Client) (majorDouyinDe
 	}
 }
 
+// ResetDouyinDevicePool clears cached virtual mobile devices so new proxy or
+// egress settings take effect immediately on the next Douyin parse.
+func ResetDouyinDevicePool() {
+	majorDouyinPoolMu.Lock()
+	majorDouyinPool = nil
+	majorDouyinPoolIdx = 0
+	majorDouyinPoolMu.Unlock()
+}
+
 // majorDouyinEvictDevice removes an invalidated mobile device from the pool.
 func majorDouyinEvictDevice(target majorDouyinDevice) {
 	majorDouyinPoolMu.Lock()

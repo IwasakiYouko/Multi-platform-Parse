@@ -66,7 +66,7 @@ func (p *preparation) stageExtraction(ctx context.Context, result model.ParseRes
 		return nil, err
 	}
 	p.manager.mu.Lock()
-	available := p.cfg.Media.MaxDiskBytes - p.manager.used
+	available := p.manager.liveMaxDiskBytes(p.cfg.Media.MaxDiskBytes) - p.manager.used
 	p.manager.mu.Unlock()
 	limit := min(3*p.hardLimit(), available)
 	if limit < 1024 {

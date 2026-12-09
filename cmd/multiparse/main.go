@@ -32,7 +32,7 @@ import (
 	"multiparse/internal/web"
 )
 
-const version = "2.2.0"
+const version = "2.3.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -184,19 +184,28 @@ func run() error {
 			}
 		},
 		PrepareConfig: func(old, new model.Config) (func(), func(), error) { return runtime.Prepare(old.Server, new.Server) },
-		ConfigChanged: func(old, new model.Config) {
+		ConfigChangedReport: func(old, new model.Config) []string {
+			var effects []string
 			if old.Server.Listen != new.Server.Listen || old.Server.Port != new.Server.Port || old.Server.TLS != new.Server.TLS {
 				revoked := old
 				revoked.OneBot.Token = "revoked:" + old.OneBot.Token
 				hub.Reconfigure(revoked, new)
+				effects = append(effects, "已热切换服务监听/TLS 配置并通知 OneBot 客户端重连")
 			} else {
 				hub.Reconfigure(old, new)
+				if old.OneBot.Token != new.OneBot.Token {
+					effects = append(effects, "已更新 OneBot Token 并立即断开旧连接")
+				}
 			}
-			service.Reconfigure(old, new)
+			effects = append(effects, service.ReconfigureWithReport(old, new)...)
+			return effects
 		},
-		ClearCache:  service.Cleanup,
-		DeleteCache: service.DeleteCacheEntry,
-		TestProxy:   func(ctx context.Context, platform string) error { return netx.ProxyTest(ctx, st.Config(), platform) },
+		ClearCache:          service.Cleanup,
+		DeleteCache:         service.DeleteCacheEntry,
+		TestProxy:           func(ctx context.Context, platform string) error { return netx.ProxyTest(ctx, st.Config(), platform) },
+		TestProxyWithConfig: func(ctx context.Context, cfg model.Config, platform string) error { return netx.ProxyTest(ctx, cfg, platform) },
+		ReloadTLS:           func() (any, error) { return runtime.ReloadTLS(st.Config().Server) },
+		ClearCooldowns:      service.ClearCooldowns,
 		Submit: func(ctx context.Context, raw string) (string, error) {
 			return service.Submit(ctx, model.Target{}, extractFirst(raw))
 		},
@@ -209,6 +218,12 @@ func run() error {
 		return err
 	}
 	defer admin.Close()
+	hub.SetOnStatusChange(func() {
+		admin.PublishEvent("status.patch", nil)
+	})
+	service.SetOnEvent(func(kind string, payload any) {
+		admin.PublishEvent(kind, payload)
+	})
 	mux := http.NewServeMux()
 	mux.Handle("/api/", admin.Handler())
 	mux.Handle("/healthz", admin.Handler())
