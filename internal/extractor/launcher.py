@@ -316,6 +316,33 @@ class QuietLogger:
     warning = error = debug
 
 
+def bounded_format_spec(limit):
+    target = limit
+    if target >= 16 << 20:
+        # Reserve working headroom for separate video/audio streams + merged output
+        # so yt-dlp picks a resolution that fits the configured MaxBytes instead of
+        # downloading an oversized stream only to exceed the budget or output cap.
+        target = min(target // 3, 500 << 20)
+    # Leave ~5% MP4 container muxing headroom and enforce v_max + a_max <= 0.95 * target
+    # across every bounded tier so combined output never exceeds MaxBytes.
+    output_cap = max(1, int(target * 0.95))
+    tiers = (
+        (max(1, int(target * 0.80)), max(1, int(target * 0.15))),
+        (max(1, int(target * 0.70)), max(1, int(target * 0.25))),
+        (max(1, int(target * 0.50)), max(1, int(target * 0.45))),
+    )
+    parts = []
+    for attr in ("filesize", "filesize_approx"):
+        for v_max, a_max in tiers:
+            parts.append(f"bv*[vcodec^=avc][{attr}<={v_max}]+ba[acodec^=mp4a][{attr}<={a_max}]")
+        for v_max, a_max in tiers:
+            parts.append(f"bv*[{attr}<={v_max}]+ba[{attr}<={a_max}]")
+    parts.append(f"b[filesize<={output_cap}]")
+    parts.append(f"b[filesize_approx<={output_cap}]")
+    parts.append("bv*+ba/b")
+    return "/".join(parts), target
+
+
 def execute(request):
     if request.get("mode") not in {"resolve", "download"} or request.get("platform") not in {"youtube", "facebook", "snapchat"}:
         raise PolicyError()
@@ -367,21 +394,8 @@ def execute(request):
         "writeautomaticsub":False, "getcomments":False,
     }
     if request["mode"] == "download":
-        target = request["limit"]
-        if target >= 16 << 20:
-            # Reserve working headroom for separate video/audio streams + merged output
-            # so yt-dlp picks a resolution that fits the configured MaxBytes instead of
-            # downloading an oversized stream only to exceed the budget or output cap.
-            target = min(target // 3, 500 << 20)
-        v_max = max(1, int(target * 0.85))
-        a_max = max(1, int(target * 0.25))
-        opts["format"] = (
-            f"bv*[vcodec^=avc][filesize<={v_max}]+ba[acodec^=mp4a][filesize<={a_max}]"
-            f"/bv*[vcodec^=avc][filesize_approx<={v_max}]+ba[acodec^=mp4a]"
-            f"/bv*[filesize<={v_max}]+ba[filesize<={a_max}]"
-            f"/bv*[filesize_approx<={v_max}]+ba"
-            f"/b[filesize<={target}]/b[filesize_approx<={target}]/bv*+ba/b"
-        )
+        fmt, target = bounded_format_spec(request["limit"])
+        opts["format"] = fmt
         opts["format_sort"] = ["+codec:h264", "proto:https", f"filesize~{target}"]
 
     class NoReextractDL(yt_dlp.YoutubeDL):

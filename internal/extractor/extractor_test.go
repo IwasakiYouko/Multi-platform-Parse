@@ -248,6 +248,13 @@ for bad in [lambda: os.rmdir(p.root), lambda: os.mkdir(os.path.join(os.path.dirn
         pass
     else:
         raise AssertionError("root escape accepted")
+import re
+fmt, target = bounded_format_spec(240 << 20)
+assert target == (80 << 20), target
+for pair in re.findall(r"filesize<=(\d+)\]\+ba[^\+]*?filesize<=(\d+)\]", fmt):
+    v_cap, a_cap = int(pair[0]), int(pair[1])
+    assert v_cap + a_cap <= int(target * 0.96), (v_cap, a_cap, target)
+    assert not ((67 << 20) <= v_cap and (19 << 20) <= a_cap), "86MiB pair must not match 80MiB budget"
 `, map[string]any{"dir": t.TempDir(), "limit": 1 << 20, "proxy": "http://user:secret@127.0.0.1:12345", "runtime": "/usr/local/bin/deno", "ffmpeg": "/usr/bin/ffmpeg", "ffprobe": "/usr/bin/ffprobe"})
 }
 

@@ -188,6 +188,7 @@ func TestReferenceTikTokVideoPreservesCDNBackups(t *testing.T) {
 					"Width":  float64(720),
 					"Height": float64(1280),
 					"UrlList": []any{
+						"http://v16-webapp-prime.tiktok.com/video/tos/insecure.mp4",
 						"https://v16-webapp-prime.tiktok.com/video/tos/a.mp4",
 						"https://v19-webapp-prime.tiktok.com/video/tos/b.mp4",
 						"https://www.tiktok.com/aweme/v1/play/?item_id=123",
@@ -203,7 +204,7 @@ func TestReferenceTikTokVideoPreservesCDNBackups(t *testing.T) {
 	if media.URL != "https://www.tiktok.com/aweme/v1/play/?item_id=123" {
 		t.Fatalf("unexpected primary: %q", media.URL)
 	}
-	if len(media.BackupURLs) != 2 || media.BackupURLs[0] != "https://v16-webapp-prime.tiktok.com/video/tos/a.mp4" {
-		t.Fatalf("expected direct CDN URLs preserved as BackupURLs, got %#v", media.BackupURLs)
+	if len(media.BackupURLs) != 2 || media.BackupURLs[0] != "https://v16-webapp-prime.tiktok.com/video/tos/a.mp4" || media.BackupURLs[1] != "https://v19-webapp-prime.tiktok.com/video/tos/b.mp4" {
+		t.Fatalf("expected only HTTPS direct CDN URLs preserved as BackupURLs, got %#v", media.BackupURLs)
 	}
 }

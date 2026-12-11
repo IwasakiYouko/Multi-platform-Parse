@@ -190,7 +190,10 @@ func overseasInstagramFetch(ctx context.Context, c *http.Client, code, cookie st
 	payload, err := s.graphql(ctx, "27128499623469141", map[string]any{"shortcode": code, "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": false})
 	if err != nil {
 		if strings.Contains(err.Error(), "HTTP 401") {
-			return nil, &instagramRestrictedError{reason: "匿名接口返回 HTTP 401，请配置有效的 Instagram Cookie"}
+			if strings.TrimSpace(cookie) == "" {
+				return nil, &instagramRestrictedError{reason: "匿名接口返回 HTTP 401，请配置有效的 Instagram Cookie"}
+			}
+			return nil, &instagramRestrictedError{reason: "已配置的 Instagram Cookie 被拒绝 (HTTP 401)，请更新有效 Cookie"}
 		}
 		return nil, err
 	}

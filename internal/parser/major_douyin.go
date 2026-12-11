@@ -744,6 +744,15 @@ func majorDouyinVideo(video map[string]any, headers map[string]string) (model.Me
 		score float64
 	}
 	var compatible, fallback []douyinCandidate
+	unsupportedURLs := map[string]bool{}
+	unsupportedURIs := map[string]bool{}
+	normalizeDouyinURL := func(raw string) string {
+		if u, err := url.Parse(raw); err == nil {
+			u.Path = strings.ReplaceAll(u.Path, "/playwm/", "/play/")
+			return u.String()
+		}
+		return raw
+	}
 	addCandidate := func(addr map[string]any, rate map[string]any, codecBonus float64) {
 		if len(addr) == 0 {
 			return
@@ -761,7 +770,31 @@ func majorDouyinVideo(video map[string]any, headers map[string]string) (model.Me
 			br = Number(rate["bit_rate"]) / 1e9
 		}
 		cand := douyinCandidate{addr: addr, urls: urls, score: codecBonus + pixels + br}
-		if isDouyinUnsupportedCodec(rate, urls) {
+		uri := Text(addr["uri"])
+		unsupported := isDouyinUnsupportedCodec(rate, urls)
+		if !unsupported && rate == nil {
+			if uri != "" && unsupportedURIs[uri] {
+				unsupported = true
+			} else {
+				allKnownUnsupported := true
+				for _, u := range urls {
+					if !unsupportedURLs[normalizeDouyinURL(u)] {
+						allKnownUnsupported = false
+						break
+					}
+				}
+				if allKnownUnsupported {
+					unsupported = true
+				}
+			}
+		}
+		if unsupported {
+			if uri != "" {
+				unsupportedURIs[uri] = true
+			}
+			for _, u := range urls {
+				unsupportedURLs[normalizeDouyinURL(u)] = true
+			}
 			fallback = append(fallback, cand)
 			return
 		}

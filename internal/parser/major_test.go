@@ -555,6 +555,49 @@ func TestMajorDouyinSkipsByteVC2AndSelectsH264(t *testing.T) {
 			t.Fatalf("ByteVC2 stream leaked into compatible backups: %#v", media.BackupURLs)
 		}
 	}
+	// If play_addr repeats a ByteVC2 rate without cs=5, HEVC must still beat it.
+	repeated := map[string]any{
+		"width":    576,
+		"height":   1024,
+		"duration": 10000,
+		"bit_rate": []any{
+			map[string]any{
+				"gear_name":  "normal_540_2",
+				"is_bytevc1": 2,
+				"is_h265":    2,
+				"play_addr": map[string]any{
+					"uri":      "v_bvc2",
+					"width":    576,
+					"height":   1024,
+					"url_list": []any{"https://cdn.example/bvc2-nocs.mp4"},
+				},
+			},
+			map[string]any{
+				"gear_name":  "bytevc1_720",
+				"is_bytevc1": 1,
+				"is_h265":    1,
+				"play_addr": map[string]any{
+					"uri":      "v_hevc",
+					"width":    720,
+					"height":   1280,
+					"url_list": []any{"https://cdn.example/hevc720.mp4"},
+				},
+			},
+		},
+		"play_addr": map[string]any{
+			"uri":      "v_bvc2",
+			"width":    576,
+			"height":   1024,
+			"url_list": []any{"https://cdn.example/bvc2-nocs.mp4"},
+		},
+	}
+	media2, err := majorDouyinVideo(repeated, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if media2.URL != "https://cdn.example/hevc720.mp4" {
+		t.Fatalf("expected HEVC over repeated ByteVC2 play_addr, got %q", media2.URL)
+	}
 }
 
 func TestMajorBilibiliPreFetchesBuvidAndRedirectsCVToOpus(t *testing.T) {

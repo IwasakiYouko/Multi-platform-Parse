@@ -221,6 +221,18 @@ func TestReferenceInstagramHTTP401RetriesWithCookie(t *testing.T) {
 	if queries != 2 || len(result.Media) != 1 || result.Content != "authed" {
 		t.Fatalf("unexpected HTTP 401 cookie retry result: queries=%d result=%+v", queries, result)
 	}
+	// When both anonymous and authenticated requests return HTTP 401, report configured cookie rejection.
+	both401 := &http.Client{Transport: referenceSocialTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == "https://www.instagram.com/" && req.Method == "GET" {
+			return referenceMetaHomepage(req), nil
+		}
+		resp := referenceSocialResponse(req, `{"message":"unauthorized"}`)
+		resp.StatusCode = 401
+		return resp, nil
+	})}
+	if _, err := overseasInstagram(context.Background(), both401, "https://www.instagram.com/p/AbC/", "sessionid=bad; csrftoken=bad"); err == nil || !strings.Contains(err.Error(), "已配置的 Instagram Cookie") {
+		t.Fatalf("expected configured-cookie 401 diagnosis, got: %v", err)
+	}
 }
 
 func referenceThreadsVariables(t *testing.T, req *http.Request, token string) {

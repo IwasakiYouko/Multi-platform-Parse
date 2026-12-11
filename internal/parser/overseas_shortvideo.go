@@ -159,10 +159,14 @@ func tikTokSelectURLs(value any, preferred bool) (string, []string) {
 		}
 	}
 	primary := urls[primaryIdx]
+	primaryHTTPS := strings.HasPrefix(strings.ToLower(primary), "https://")
 	seen := map[string]bool{primary: true}
 	var backups []string
 	for i, address := range urls {
 		if i == primaryIdx || seen[address] {
+			continue
+		}
+		if primaryHTTPS && !strings.HasPrefix(strings.ToLower(address), "https://") {
 			continue
 		}
 		seen[address] = true
@@ -387,7 +391,7 @@ func overseasTikTok(ctx context.Context, c *http.Client, raw, cookie string) (*m
 		cdnCookie := ""
 		if mu, parseErr := url.Parse(media.URL); parseErr == nil && s.allowed(mu) {
 			// Forward only TikTok's anonymous CDN playback token (never user-supplied
-			// session cookies or WAF challenge cookies) and only to official *.tiktok.com hosts.
+			// session cookies or WAF challenge cookies) and only over HTTPS to official *.tiktok.com hosts.
 			if rootURL, err := url.Parse("https://www.tiktok.com/"); err == nil {
 				for _, ck := range s.client.Jar.Cookies(rootURL) {
 					if ck.Name == "tt_chain_token" && ck.Value != "" {
@@ -396,6 +400,14 @@ func overseasTikTok(ctx context.Context, c *http.Client, raw, cookie string) (*m
 					}
 				}
 			}
+			// Ensure no plaintext HTTP backup URL can receive credential-bearing headers.
+			secureBackups := make([]string, 0, len(media.BackupURLs))
+			for _, b := range media.BackupURLs {
+				if bu, bErr := url.Parse(b); bErr == nil && strings.EqualFold(bu.Scheme, "https") {
+					secureBackups = append(secureBackups, b)
+				}
+			}
+			media.BackupURLs = secureBackups
 		}
 		media.Headers = Headers(cdnCookie, "https://www.tiktok.com/")
 		overseasAdd(r, media)
