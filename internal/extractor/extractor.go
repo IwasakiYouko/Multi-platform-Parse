@@ -31,7 +31,7 @@ const Engine = "yt-dlp"
 const maxJSON = 8 << 20
 const maxFiles = 64
 
-var snapchatPath = regexp.MustCompile(`^/@[a-zA-Z0-9._-]+/(?:spotlight/)?[a-zA-Z0-9_-]+/?$`)
+var snapchatPath = regexp.MustCompile(`^/(?:@[a-zA-Z0-9._-]+/(?:spotlight/)?|spotlight/)[a-zA-Z0-9_-]+/?$`)
 
 // Normalize rejects non-reference content routes and retains only reference parameters.
 func Normalize(platform, raw string) (string, error) {
@@ -44,7 +44,7 @@ func Normalize(platform, raw string) (string, error) {
 	}
 	host := strings.ToLower(u.Hostname())
 	u.Host = host
-	path := strings.TrimPrefix(u.Path, "/")
+	path := strings.Trim(u.Path, "/")
 	allowed := func(domain string) bool { return host == domain || strings.HasSuffix(host, "."+domain) }
 	keep := map[string]bool{}
 	switch platform {

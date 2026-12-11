@@ -110,7 +110,7 @@ var Platforms = []Platform{
 	{"bilibili", "哔哩哔哩", false, []string{"bilibili.com", "b23.tv", "bili2233.cn"}, []string{"video", "image", "article"}},
 	{"douyin", "抖音", false, []string{"douyin.com", "iesdouyin.com"}, []string{"video", "image"}},
 	{"tiktok", "TikTok", true, []string{"tiktok.com"}, []string{"video", "image"}},
-	{"xhs", "小红书", false, []string{"xiaohongshu.com", "xhslink.com", "xhslink.cn"}, []string{"video", "image"}},
+	{"xhs", "小红书", false, []string{"xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn"}, []string{"video", "image"}},
 	{"weibo", "微博", false, []string{"weibo.com", "weibo.cn"}, []string{"video", "image"}},
 	{"kuaishou", "快手", false, []string{"kuaishou.com", "gifshow.com", "chenzhongtech.com"}, []string{"video", "image"}},
 	{"twitter", "Twitter / X", true, []string{"twitter.com", "x.com", "t.co", "fixupx.com"}, []string{"video", "image", "article"}},

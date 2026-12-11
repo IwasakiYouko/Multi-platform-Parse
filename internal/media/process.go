@@ -154,12 +154,20 @@ func (p *preparation) sanitizeStderr(raw string) string {
 }
 
 type probeStream struct {
+	Index       *int   `json:"index"`
 	CodecType   string `json:"codec_type"`
 	CodecName   string `json:"codec_name"`
 	PixelFormat string `json:"pix_fmt"`
 	Width       int    `json:"width"`
 	Height      int    `json:"height"`
 	Duration    string `json:"duration"`
+}
+
+func (s *probeStream) mapSpec(inputIdx int, fallback string) string {
+	if s != nil && s.Index != nil && *s.Index >= 0 {
+		return fmt.Sprintf("%d:%d", inputIdx, *s.Index)
+	}
+	return fallback
 }
 type probeResult struct {
 	Streams []probeStream `json:"streams"`
@@ -170,12 +178,18 @@ type probeResult struct {
 }
 
 func (r probeResult) video() *probeStream {
+	var first *probeStream
 	for i := range r.Streams {
 		if r.Streams[i].CodecType == "video" {
-			return &r.Streams[i]
+			if r.Streams[i].CodecName != "" && r.Streams[i].CodecName != "none" {
+				return &r.Streams[i]
+			}
+			if first == nil {
+				first = &r.Streams[i]
+			}
 		}
 	}
-	return nil
+	return first
 }
 func (r probeResult) audio() *probeStream {
 	for i := range r.Streams {
@@ -252,7 +266,7 @@ func (p *preparation) probe(ctx context.Context, path string) (probeResult, erro
 	defer cancel()
 	args := []string{"-v", "error", "-threads", "2"}
 	args = append(args, inputOptions(path)...)
-	args = append(args, "-show_entries", "stream=codec_type,codec_name,pix_fmt,width,height,duration:format=format_name,duration", "-of", "json", path)
+	args = append(args, "-show_entries", "stream=index,codec_type,codec_name,pix_fmt,width,height,duration:format=format_name,duration", "-of", "json", path)
 	command := exec.CommandContext(ctx, "ffprobe", args...)
 	command.Env = processEnv()
 	stdout := &cappedBuffer{limit: 1 << 20}
@@ -507,6 +521,9 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 	if video == nil && audio == nil {
 		return empty, errors.New("下载内容不含音视频")
 	}
+	if video != nil && (video.CodecName == "" || video.CodecName == "none") {
+		return empty, errors.New("视频编码格式不受ffmpeg支持")
+	}
 	if item.Kind == "image" && !hls {
 		if video == nil || audio != nil {
 			return empty, errors.New("图片地址实际返回非图片媒体")
@@ -516,7 +533,7 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 		if !imageFormat || duration > 1 {
 			return empty, errors.New("图片格式不受支持或实际是视频")
 		}
-		args := append(inputOptions(input), "-i", input, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=w='min(4096,iw)':h='min(4096,ih)':force_original_aspect_ratio=decrease", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe")
+		args := append(inputOptions(input), "-i", input, "-map", video.mapSpec(0, "0:v:0"), "-frames:v", "1", "-vf", "scale=w='min(4096,iw)':h='min(4096,ih)':force_original_aspect_ratio=decrease", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe")
 		imagePath, err := p.ffmpeg(ctx, args, ".jpg", min(p.hardLimit(), 20<<20))
 		if err != nil {
 			return empty, err
@@ -626,13 +643,13 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 				args = append(args, "-i", audioInput)
 			}
 			if video != nil {
-				args = append(args, "-map", "0:v:0")
+				args = append(args, "-map", video.mapSpec(0, "0:v:0"))
 			}
 			if audio != nil {
 				if audioInput != "" {
-					args = append(args, "-map", "1:a:0")
+					args = append(args, "-map", audio.mapSpec(1, "1:a:0"))
 				} else {
-					args = append(args, "-map", "0:a:0")
+					args = append(args, "-map", audio.mapSpec(0, "0:a:0"))
 				}
 			}
 			if video != nil {
@@ -727,7 +744,7 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 		if thumbnail != "" {
 			if compatibleVideo {
 				// Stream-copied videos bypassed full decode; verify at least one decodable frame exists.
-				if err = p.verifyVideoFrame(ctx, output); err != nil {
+				if err = p.verifyVideoFrame(ctx, output, v.mapSpec(0, "0:v:0")); err != nil {
 					_ = p.discard(thumbnail)
 					return empty, fmt.Errorf("生成视频封面失败: %w", err)
 				}
@@ -738,7 +755,7 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 				if seek != "" {
 					args = append(args, "-ss", seek)
 				}
-				args = append(args, "-i", output, "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=w=1280:h=1280:force_original_aspect_ratio=decrease", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe")
+				args = append(args, "-i", output, "-map", v.mapSpec(0, "0:v:0"), "-frames:v", "1", "-vf", "scale=w=1280:h=1280:force_original_aspect_ratio=decrease", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe")
 				return args
 			}
 			if duration >= 1.2 {
@@ -767,7 +784,7 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 	return model.Artifact{Kind: kind, Path: output, ThumbPath: thumbnail, Size: stat.Size(), Duration: duration, Width: width, Height: height}, nil
 }
 
-func (p *preparation) verifyVideoFrame(ctx context.Context, path string) error {
+func (p *preparation) verifyVideoFrame(ctx context.Context, path, videoMap string) error {
 	release, err := p.manager.acquire(ctx, true, p.cfg.Media.TranscodeConcurrency)
 	if err != nil {
 		return err
@@ -777,7 +794,7 @@ func (p *preparation) verifyVideoFrame(ctx context.Context, path string) error {
 	defer cancel()
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2"}
 	args = append(args, inputOptions(path)...)
-	args = append(args, "-i", path, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-")
+	args = append(args, "-i", path, "-map", videoMap, "-frames:v", "1", "-f", "null", "-")
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	cmd.Env = processEnv()
 	stderr := &cappedBuffer{limit: 8 << 10}

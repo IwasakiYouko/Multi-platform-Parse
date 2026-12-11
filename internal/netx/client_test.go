@@ -2,11 +2,15 @@ package netx
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"multiparse/internal/model"
 )
@@ -110,5 +114,73 @@ func TestCookieScopesAndNoEnvironmentProxy(t *testing.T) {
 	}
 	if err != nil && strings.Contains(err.Error(), "secret") {
 		t.Fatal("proxy error exposed credential")
+	}
+}
+
+func TestDialParallelHappyEyeballs(t *testing.T) {
+	v6a := netip.MustParseAddr("2606:4700:4700::1111")
+	v6b := netip.MustParseAddr("2606:4700:4700::1001")
+	v4 := netip.MustParseAddr("1.1.1.1")
+	primaries, fallbacks := splitAddressFamilies([]netip.Addr{v6a, v6b, v4})
+	if len(primaries) != 2 || len(fallbacks) != 1 || !primaries[0].Is6() || !fallbacks[0].Is4() {
+		t.Fatalf("unexpected family split: primaries=%v fallbacks=%v", primaries, fallbacks)
+	}
+
+	// Simulate an IPv6 blackhole (blocks until canceled) with a fast IPv4 fallback.
+	var primaryCanceled atomic.Bool
+	dialAddr := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if strings.HasPrefix(addr, "[") {
+			<-ctx.Done()
+			primaryCanceled.Store(true)
+			return nil, ctx.Err()
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+	start := time.Now()
+	conn, err := dialParallel(context.Background(), "tcp", "443", primaries, fallbacks, 30*time.Millisecond, dialAddr)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected IPv4 fallback win, got error: %v", err)
+	}
+	_ = conn.Close()
+	if elapsed > time.Second {
+		t.Fatalf("happy eyeballs fallback took too long: %v", elapsed)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !primaryCanceled.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !primaryCanceled.Load() {
+		t.Fatal("losing primary dial was not canceled")
+	}
+
+	// Fast failure on primary must start fallback immediately without waiting full delay.
+	fastFail := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if strings.HasPrefix(addr, "[") {
+			return nil, errors.New("network unreachable")
+		}
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+	start = time.Now()
+	conn, err = dialParallel(context.Background(), "tcp", "443", []netip.Addr{v6a}, []netip.Addr{v4}, 2*time.Second, fastFail)
+	elapsed = time.Since(start)
+	if err != nil {
+		t.Fatalf("expected immediate fallback after primary error, got: %v", err)
+	}
+	_ = conn.Close()
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("fallback waited for delay after immediate primary failure: %v", elapsed)
+	}
+
+	// Both families failing returns an error cleanly.
+	bothFail := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return nil, errors.New("refused")
+	}
+	if _, err := dialParallel(context.Background(), "tcp", "443", []netip.Addr{v6a}, []netip.Addr{v4}, 20*time.Millisecond, bothFail); err == nil {
+		t.Fatal("expected error when both address families fail")
 	}
 }

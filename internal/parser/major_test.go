@@ -514,3 +514,173 @@ func TestMajorBiliSelectStreamURLsDeprioritizesPCDN(t *testing.T) {
 		t.Fatalf("unexpected PCDN backup ordering: %#v", backups)
 	}
 }
+
+func TestMajorDouyinSkipsByteVC2AndSelectsH264(t *testing.T) {
+	video := map[string]any{
+		"width":    576,
+		"height":   1024,
+		"duration": 47000,
+		"bit_rate": []any{
+			map[string]any{
+				"gear_name":  "720_1_2",
+				"is_bytevc1": 2,
+				"is_h265":    2,
+				"play_addr": map[string]any{
+					"width":    720,
+					"height":   1280,
+					"url_list": []any{"https://cdn.example/vvc.mp4?cs=5&ds=3"},
+				},
+			},
+		},
+		"play_addr_h264": map[string]any{
+			"width":    576,
+			"height":   1024,
+			"url_list": []any{"https://cdn.example/playwm/h264.mp4?cs=0"},
+		},
+		"play_addr_265": map[string]any{
+			"width":    720,
+			"height":   1280,
+			"url_list": []any{"https://cdn.example/h265.mp4?cs=2"},
+		},
+	}
+	media, err := majorDouyinVideo(video, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if media.URL != "https://cdn.example/play/h264.mp4?cs=0" {
+		t.Fatalf("expected H.264 stream over ByteVC2, got %q", media.URL)
+	}
+	for _, b := range media.BackupURLs {
+		if strings.Contains(b, "cs=5") {
+			t.Fatalf("ByteVC2 stream leaked into compatible backups: %#v", media.BackupURLs)
+		}
+	}
+	// If play_addr repeats a ByteVC2 rate without cs=5, HEVC must still beat it.
+	repeated := map[string]any{
+		"width":    576,
+		"height":   1024,
+		"duration": 10000,
+		"bit_rate": []any{
+			map[string]any{
+				"gear_name":  "normal_540_2",
+				"is_bytevc1": 2,
+				"is_h265":    2,
+				"play_addr": map[string]any{
+					"uri":      "v_bvc2",
+					"width":    576,
+					"height":   1024,
+					"url_list": []any{"https://cdn.example/bvc2-nocs.mp4"},
+				},
+			},
+			map[string]any{
+				"gear_name":  "bytevc1_720",
+				"is_bytevc1": 1,
+				"is_h265":    1,
+				"play_addr": map[string]any{
+					"uri":      "v_hevc",
+					"width":    720,
+					"height":   1280,
+					"url_list": []any{"https://cdn.example/hevc720.mp4"},
+				},
+			},
+		},
+		"play_addr": map[string]any{
+			"uri":      "v_bvc2",
+			"width":    576,
+			"height":   1024,
+			"url_list": []any{"https://cdn.example/bvc2-nocs.mp4"},
+		},
+	}
+	media2, err := majorDouyinVideo(repeated, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if media2.URL != "https://cdn.example/hevc720.mp4" {
+		t.Fatalf("expected HEVC over repeated ByteVC2 play_addr, got %q", media2.URL)
+	}
+}
+
+func TestMajorBilibiliPreFetchesBuvidAndRedirectsCVToOpus(t *testing.T) {
+	var order []string
+	client := &http.Client{Transport: majorTestTransport(func(r *http.Request) (*http.Response, error) {
+		order = append(order, r.URL.Path)
+		switch r.URL.Path {
+		case "/x/frontend/finger/spi":
+			return majorTestResponse(r, `{"code":0,"data":{"b_3":"buvid3_val","b_4":"buvid4_val"}}`), nil
+		case "/x/web-interface/view":
+			if !strings.Contains(r.Header.Get("Cookie"), "buvid3=buvid3_val") {
+				t.Errorf("view request missing pre-fetched buvid3: %q", r.Header.Get("Cookie"))
+			}
+			return majorTestResponse(r, `{"code":0,"data":{"bvid":"BV1xx411c7mD","title":"T","owner":{"name":"UP"},"pages":[{"page":1,"cid":11,"duration":10}]}}`), nil
+		case "/x/player/playurl":
+			return majorTestResponse(r, `{"code":0,"data":{"durl":[{"url":"https://cdn.bilivideo.com/v.mp4","length":10000}]}}`), nil
+		case "/read/mobile":
+			resp := majorTestResponse(r, "")
+			resp.StatusCode = 302
+			resp.Header.Set("Location", "https://m.bilibili.com/opus/1280243830180806676")
+			return resp, nil
+		case "/opus/1280243830180806676":
+			return majorTestResponse(r, "<html>opus</html>"), nil
+		case "/x/polymer/web-dynamic/v1/detail":
+			if r.URL.Query().Get("id") != "1280243830180806676" {
+				t.Fatalf("wrong opus id: %s", r.URL)
+			}
+			return majorTestResponse(r, `{"code":0,"data":{"item":{"modules":{"module_author":{"name":"UP"},"module_dynamic":{"major":{"opus":{"title":"专栏标题","summary":{"text":"专栏正文"},"pics":[{"url":"https://i0.hdslb.com/p.jpg"}]}}}}}}}`), nil
+		default:
+			t.Fatalf("unexpected request: %s", r.URL)
+			return nil, nil
+		}
+	})}
+	if _, err := majorBilibili(context.Background(), client, "https://www.bilibili.com/video/BV1xx411c7mD", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) < 2 || order[0] != "/x/frontend/finger/spi" || order[1] != "/x/web-interface/view" {
+		t.Fatalf("expected spi before view, got order: %v", order)
+	}
+	cvRes, err := majorBilibili(context.Background(), client, "https://www.bilibili.com/read/cv54322545", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cvRes.Title != "专栏标题" || cvRes.CanonicalURL != "https://www.bilibili.com/opus/1280243830180806676" || len(cvRes.Media) != 1 {
+		t.Fatalf("unexpected cv->opus result: %+v", cvRes)
+	}
+}
+
+func TestMajorXHSRednoteAndShortlinkUpgrade(t *testing.T) {
+	if err := majorXHSLocation("https://www.rednote.com/404/sec_abc"); err == nil || !strings.Contains(err.Error(), "风控") {
+		t.Fatalf("expected rednote /404/sec classified as risk-control, got: %v", err)
+	}
+	if err := majorXHSLocation("https://www.rednote.com/explore/abc"); err != nil {
+		t.Fatalf("rednote explore rejected: %v", err)
+	}
+	expiredClient := &http.Client{Transport: majorTestTransport(func(r *http.Request) (*http.Response, error) {
+		resp := majorTestResponse(r, "")
+		resp.StatusCode = 307
+		resp.Header.Set("Location", "http://www.xiaohongshu.com")
+		return resp, nil
+	})}
+	if _, err := majorXHS(context.Background(), expiredClient, "https://xhslink.com/a/expired", ""); !referenceUnavailable(err) {
+		t.Fatalf("expected ContentUnavailableError for expired shortlink to homepage, got: %v", err)
+	}
+}
+
+func TestMajorBiliSelectStreamURLsAppendsStandardMirrorsForOverseas(t *testing.T) {
+	item := map[string]any{
+		"baseUrl":   "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/12/34/test.m4s?e=123",
+		"backupUrl": []any{"https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/12/34/test.m4s?e=123"},
+	}
+	primary, backups := majorBiliSelectStreamURLs(item)
+	if primary != "https://upos-hz-mirrorakam.akamaized.net/upgcxcode/12/34/test.m4s?e=123" {
+		t.Fatalf("unexpected primary: %q", primary)
+	}
+	foundCos := false
+	for _, b := range backups {
+		if b == "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/test.m4s?e=123" {
+			foundCos = true
+			break
+		}
+	}
+	if !foundCos {
+		t.Fatalf("expected standard mirror fallback for overseas Akamai/COSOV host, got %#v", backups)
+	}
+}

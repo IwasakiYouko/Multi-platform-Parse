@@ -150,6 +150,9 @@ func mediumWithHTTP(ctx context.Context, raw string, do func(*http.Request) (*ht
 		return nil, fmt.Errorf("medium: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("medium: 访问被站点安全策略拦截 (HTTP 403)，请尝试切换海外代理节点")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("medium: HTTP %d", resp.StatusCode)
 	}

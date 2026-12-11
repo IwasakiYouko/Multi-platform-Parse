@@ -26,7 +26,7 @@ func majorXHS(ctx context.Context, c *http.Client, raw, cookie string) (*model.P
 		return nil, err
 	}
 	if u.Hostname() == "xhslink.com" || u.Hostname() == "xhslink.cn" || strings.HasSuffix(u.Hostname(), ".xhslink.com") || strings.HasSuffix(u.Hostname(), ".xhslink.cn") {
-		_, final, e := Get(netx.WithoutCookies(ctx), c, raw, majorXHSHeaders("", raw, true))
+		final, e := majorXHSExpandShort(ctx, c, raw)
 		if e != nil {
 			return nil, e
 		}
@@ -36,6 +36,9 @@ func majorXHS(ctx context.Context, c *http.Client, raw, cookie string) (*model.P
 		return nil, err
 	}
 	id := majorXHSID(raw)
+	if id == "" {
+		return nil, &ContentUnavailableError{Reason: "小红书短链已失效或未指向具体笔记"}
+	}
 	extract := func(cookie string, mobile bool) (*model.ParseResult, error) {
 		// Preserve signed xsec_token and xsec_source parameters unchanged during upstream request.
 		requestCtx := ctx
@@ -91,8 +94,68 @@ func majorXHS(ctx context.Context, c *http.Client, raw, cookie string) (*model.P
 	return r, err
 }
 
+func majorXHSIsSiteHost(host string) bool {
+	host = strings.ToLower(host)
+	return host == "xiaohongshu.com" || strings.HasSuffix(host, ".xiaohongshu.com") ||
+		host == "rednote.com" || strings.HasSuffix(host, ".rednote.com")
+}
+
+func majorXHSExpandShort(ctx context.Context, c *http.Client, raw string) (string, error) {
+	noFollow := *c
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	current := raw
+	for range 5 {
+		req, err := http.NewRequestWithContext(netx.WithoutCookies(ctx), http.MethodGet, current, nil)
+		if err != nil {
+			return "", err
+		}
+		for k, v := range majorXHSHeaders("", current, true) {
+			req.Header.Set(k, v)
+		}
+		resp, err := noFollow.Do(req)
+		if err != nil {
+			return "", err
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				break
+			}
+			curURL, err := url.Parse(current)
+			if err != nil {
+				return "", err
+			}
+			next, err := url.Parse(loc)
+			if err != nil {
+				return "", err
+			}
+			next = curURL.ResolveReference(next)
+			if curURL.Scheme == "https" && next.Scheme == "http" {
+				// xhslink.com sometimes redirects to http://www.xiaohongshu.com/...;
+				// safely upgrade official XHS hosts to HTTPS rather than downgrading.
+				if majorXHSIsSiteHost(next.Hostname()) || strings.HasSuffix(strings.ToLower(next.Hostname()), "xhslink.com") || strings.HasSuffix(strings.ToLower(next.Hostname()), "xhslink.cn") {
+					next.Scheme = "https"
+				} else {
+					return "", fmt.Errorf("拒绝HTTPS降级重定向")
+				}
+			}
+			current = next.String()
+			if majorXHSIsSiteHost(next.Hostname()) {
+				return current, nil
+			}
+			continue
+		}
+		if resp.StatusCode >= 400 {
+			return "", fmt.Errorf("平台返回HTTP %d", resp.StatusCode)
+		}
+		return current, nil
+	}
+	return current, nil
+}
+
 func majorXHSHeaders(cookie, raw string, mobile bool) map[string]string {
-	h := majorHeaders(cookie, "https://www.xiaohongshu.com/", raw, "xiaohongshu.com")
+	h := majorHeaders(cookie, "https://www.xiaohongshu.com/", raw, "xiaohongshu.com", "rednote.com")
 	h["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
 	if mobile {
 		h["User-Agent"] = majorMobileUA
@@ -106,7 +169,7 @@ func majorXHSLocation(raw string) error {
 	if err != nil {
 		return err
 	}
-	if u.Hostname() != "xiaohongshu.com" && !strings.HasSuffix(u.Hostname(), ".xiaohongshu.com") {
+	if !majorXHSIsSiteHost(u.Hostname()) {
 		return fmt.Errorf("小红书分享链接没有指向站内笔记")
 	}
 	switch {

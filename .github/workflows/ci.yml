@@ -196,10 +196,18 @@ jobs:
           cat >> "$RUNNER_TEMP/release-notes" <<'NOTES'
           Single-container Linux amd64 Alpine image (`alpine:3.24`) for Multi-platform-Parse. YouTube, Facebook, and Snapchat use the bundled, pinned yt-dlp/EJS/Deno runtime; all other platforms use native Go adapters.
 
-          Highlights in v2.3.0:
-          - Refactored Admin Console (Vite + React 19 + TypeScript): modular embedded UI compiled into `internal/ui/dist` via multi-stage Docker build (runtime Alpine image remains Node-free) with strict `script-src 'self'` CSP, high-density light/dark styling, and single-source Go template/URL rendering (`POST /api/template/render`).
-          - Full-chain Hot-Reload & Immediate-Effect Configuration: granular `PATCH /api/config/*` & `PATCH /api/config/platforms/{id}` with optimistic revision locking (`X-Config-Revision`), 10-minute Sudo short-term elevation (`POST /api/auth/elevate` / `lock`), Server-Sent Events live sync (`GET /api/events`), and encrypted 25-snapshot config history with one-click rollback (`GET /api/config/history`, `POST /api/config/rollback/{rev}`).
-          - Runtime Hot-Reload Fixes: queued & retried tasks read live config instead of stale snapshots; raising download/transcode concurrency immediately wakes blocked `media.Manager` waiters; shrinking `max_disk_bytes` automatically evicts oldest unleased cache entries (LRU); updating a platform Cookie immediately invalidates stale cache entries and isolates cache keys by auth fingerprint & `oversize_mode`; proxy/overseas changes reset the Douyin device pool; plus in-place TLS certificate reload (`POST /api/system/tls/reload`), candidate proxy testing, and `admin_networks` self-lockout protection.
+          Highlights in v2.3.1:
+          - Dual-Stack Happy Eyeballs Dialing (`internal/netx`): races IPv4/IPv6 with a 250ms stagger while keeping strict SSRF IP pinning and proxy tunnel guarantees, eliminating 45s+ IPv6 blackhole timeouts on default Docker bridge networks across Bangumi, YouTube, Facebook, Douyin, Weixin, and more.
+          - Major Video & Media Download Fixes:
+            - **Bilibili**: pre-fetches anonymous `buvid3`/`buvid4` before `/x/web-interface/view` to eliminate HTTP 412; appends standard official upos mirror fallbacks when overseas `akamaized.net`/`*ov.bilivideo.com` CDN edges return HTTP 403/567; resolves `/read/cv` articles via `/read/mobile` -> `/opus/` with `/x/article/viewinfo` fallback.
+            - **Douyin**: filters out ffmpeg-undecodable ByteVC2 (`is_bytevc1=2` / `cs=5`) tracks in favor of H.264/H.265 streams and adds clean codec-error failover in `internal/media`.
+            - **TikTok**: forwards only TikTok's anonymous `tt_chain_token` playback cookie to official `*.tiktok.com` CDNs (never leaking user cookies or WAF tokens) and preserves direct CDN URLs as `BackupURLs`.
+            - **YouTube (`yt-dlp` launcher)**: selects H.264 + AAC streams within the configured size budget instead of hardcoding `filesize~500M` and allows idempotent `os.mkdir` on the stage root.
+          - Multi-Platform Routing & Resilience Improvements:
+            - **Facebook & Snapchat**: accepts `/watch/?v=` trailing slashes and direct `/spotlight/<id>` URLs.
+            - **Douban**: allows `movie/book/music.douban.com` hosts and fetches `/review/` and `/note/` via the mobile rexxar JSON API (with HTML scraping fallback).
+            - **Pipix & Zuiyou**: adds public `cell_h5_comment` fallback when `RENDER_DATA` is absent on Pipix, and extracts `pid` from Zuiyou `/detail/<pid>` paths.
+            - **XHS, Weibo, Instagram & Medium**: safely upgrades official `xhslink.com` -> `http://*.xiaohongshu.com` redirects to HTTPS and recognizes `rednote.com`; adds `m.weibo.cn/statuses/show` fallback with clear visitor/Cookie errors; retries Instagram HTTP 401 automatically when a Cookie is configured; and provides clearer HTTP 403 guidance for Medium.
 
           Offline / archive installation: download the `.tar.gz` image archive, `SHA256SUMS`, `compose.yaml`, `alpine-packages.txt`, and `default.env.example` from this Release. Save `default.env.example` locally as `.env.example`, verify with `sha256sum -c SHA256SUMS`, load the image archive with the command above, copy `.env.example` to `.env`, create `certs/`, and run `docker compose up -d --no-build`.
 

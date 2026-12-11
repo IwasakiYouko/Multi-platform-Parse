@@ -312,3 +312,21 @@ func TestIsRetryableAndStderrSanitization(t *testing.T) {
 		t.Fatalf("expected tail 600 runes, got %d", utf8.RuneCountInString(sanitized))
 	}
 }
+
+func TestProbeVideoStreamMappingUsesSelectedIndex(t *testing.T) {
+	idx0, idx2 := 0, 2
+	r := probeResult{
+		Streams: []probeStream{
+			{Index: &idx0, CodecType: "video", CodecName: ""},
+			{Index: &idx2, CodecType: "video", CodecName: "h264", Width: 720, Height: 1280},
+		},
+	}
+	v := r.video()
+	if v == nil || v.CodecName != "h264" || v.mapSpec(0, "0:v:0") != "0:2" {
+		t.Fatalf("expected selected decodable stream index 0:2, got %+v", v)
+	}
+	noIndex := probeStream{CodecType: "video", CodecName: "h264"}
+	if noIndex.mapSpec(0, "0:v:0") != "0:v:0" {
+		t.Fatalf("expected fallback 0:v:0 when index absent, got %q", noIndex.mapSpec(0, "0:v:0"))
+	}
+}

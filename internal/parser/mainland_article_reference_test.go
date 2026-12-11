@@ -299,3 +299,24 @@ func TestArticleToutiaoShortlinkMicroAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestArticleDoubanReviewAndNoteRexxarAPI(t *testing.T) {
+	client := articleFixtureClient(t, map[string]string{
+		"m.douban.com/rexxar/api/v2/review/17948149": `{"title":"影评标题","user":{"name":"影评作者"},"content":"<p>影评正文</p>","photos":[{"image":{"large":{"url":"https://img9.doubanio.com/view/thing_review/l/public/p1.jpg","width":600,"height":800},"normal":{"url":"https://img9.doubanio.com/view/thing_review/m/public/p1.jpg"}}}]}`,
+		"m.douban.com/rexxar/api/v2/note/807692055":  `{"title":"日记标题","author":{"name":"日记作者"},"content":"<p>日记正文</p>"}`,
+	})
+	review, err := mainlandDouban(context.Background(), client, "https://movie.douban.com/review/17948149/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if review.Title != "影评标题" || review.Author != "影评作者" || review.Type != "article" || len(review.Media) != 1 || review.Media[0].URL != "https://img9.doubanio.com/view/thing_review/l/public/p1.jpg" {
+		t.Fatalf("unexpected review result: %+v", review)
+	}
+	note, err := mainlandDouban(context.Background(), client, "https://www.douban.com/note/807692055/", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note.Title != "日记标题" || note.Author != "日记作者" || note.Type != "article" || !strings.Contains(note.Content, "日记正文") {
+		t.Fatalf("unexpected note result: %+v", note)
+	}
+}
