@@ -307,3 +307,74 @@ func TestSocialMigrationZuiyouReferenceErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestSocialMigrationZuiyouDetailPath(t *testing.T) {
+	body := `{"data":{"post":{"content":"最右正文","member":{"name":"作者"},"imgs":[{"id":1,"urls":{"orig":{"urls":["https://cdn.example/photo.jpg"]}}}]}}}`
+	client := &http.Client{Transport: socialMigrationTransport(func(req *http.Request) (*http.Response, error) {
+		var payload map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload["pid"] != float64(2552768296) {
+			t.Fatalf("expected detail pid 2552768296, got %#v err=%v", payload, err)
+		}
+		return socialMigrationResponse(req, body), nil
+	})}
+	r, err := mainlandZuiyou(context.Background(), client, "https://www.izuiyou.com/detail/2552768296", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Content != "最右正文" || r.Author != "作者" || len(r.Media) != 1 {
+		t.Fatalf("unexpected zuiyou detail result: %+v", r)
+	}
+}
+
+func TestSocialMigrationPipixCommentAPIFallback(t *testing.T) {
+	client := &http.Client{Transport: socialMigrationTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/bds/cell/cell_h5_comment/" {
+			if req.URL.Query().Get("cell_id") != "7385813877985909043" {
+				t.Fatalf("unexpected cell_id: %s", req.URL)
+			}
+			return socialMigrationResponse(req, `{"status_code":0,"data":{"cell_comments":[{"comment_info":{"item":{"item_id_str":"7385813877985909043","item_type":2,"content":"","share":{"title":"皮皮虾分享标题"},"author":{"name":"皮友"},"video":{"video_high":{"duration":12.3,"width":720,"height":1280,"url_list":[{"url":"https://cdn.example/ppx.mp4"}],"cover_image":{"download_list":[{"url":"https://cdn.example/cover.jpg"}]}}}}}}]}}`), nil
+		}
+		return socialMigrationResponse(req, `<html><body>SPA shell without RENDER_DATA</body></html>`), nil
+	})}
+	r, err := mainlandPipix(context.Background(), client, "https://h5.pipix.com/item/7385813877985909043", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Title != "皮皮虾分享标题" || r.Author != "皮友" || len(r.Media) != 1 || r.Media[0].URL != "https://cdn.example/ppx.mp4" || r.Media[0].Duration != 13 {
+		t.Fatalf("unexpected pipix comment fallback result: %+v", r)
+	}
+}
+
+func TestSocialMigrationWeiboMobileFallbackAndVisitorError(t *testing.T) {
+	client := &http.Client{Transport: socialMigrationTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "weibo.com" {
+			return socialMigrationResponse(req, `<html><script>Sina Visitor System</script></html>`), nil
+		}
+		if req.URL.Host == "m.weibo.cn" && req.URL.Path == "/statuses/show" {
+			return socialMigrationResponse(req, `{"ok":1,"data":{"id":"4840673008419178","bid":"Abcd12345","text":"移动端微博正文 #热搜#","user":{"id":123,"screen_name":"测试账号"},"pics":[{"url":"https://cdn.example/thumb.jpg","large":{"url":"https://cdn.example/large.jpg","geo":{"width":800,"height":600}}}]}}`), nil
+		}
+		return nil, fmt.Errorf("unexpected URL: %s", req.URL)
+	})}
+	r, err := mainlandWeibo(context.Background(), client, "https://m.weibo.cn/detail/4840673008419178", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Author != "测试账号" || !strings.Contains(r.Content, "移动端微博正文") || len(r.Media) != 1 || r.Media[0].URL != "https://cdn.example/large.jpg" {
+		t.Fatalf("unexpected weibo mobile fallback: %+v", r)
+	}
+
+	deletedClient := &http.Client{Transport: socialMigrationTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "weibo.com" {
+			return socialMigrationResponse(req, `<html>visitor</html>`), nil
+		}
+		return socialMigrationResponse(req, `{"ok":0,"errno":"20101","msg":"该微博不存在"}`), nil
+	})}
+	if _, err := mainlandWeibo(context.Background(), deletedClient, "https://m.weibo.cn/detail/4840673008419178", ""); !referenceUnavailable(err) {
+		t.Fatalf("expected ContentUnavailableError for deleted weibo, got: %v", err)
+	}
+
+	visitorOnly := socialMigrationClient(t, `<html><script>Sina Visitor</script></html>`)
+	if _, err := mainlandWeibo(context.Background(), visitorOnly, "https://m.weibo.cn/detail/4840673008419178", ""); err == nil || !strings.Contains(err.Error(), "Cookie") || strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("expected friendly visitor cookie message, got: %v", err)
+	}
+}

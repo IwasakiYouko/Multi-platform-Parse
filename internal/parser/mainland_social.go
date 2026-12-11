@@ -145,6 +145,9 @@ func mainlandWeibo(ctx context.Context, c *http.Client, raw, cookie string) (*mo
 		component, _ := json.Marshal(map[string]any{"Component_Play_Playinfo": map[string]string{"oid": id}})
 		body := url.Values{"data": {string(component)}}
 		if err = mainlandPost(ctx, c, "https://weibo.com/tv/api/component?page="+url.QueryEscape("/tv/show/"+id), h, []byte(body.Encode()), &data); err != nil {
+			if strings.Contains(err.Error(), "invalid character '<'") {
+				return nil, fmt.Errorf("微博触发访客验证，请在后台配置有效的微博 Cookie")
+			}
 			return nil, err
 		}
 		pi := data.Data.Play
@@ -161,6 +164,16 @@ func mainlandWeibo(ctx context.Context, c *http.Client, raw, cookie string) (*mo
 	}
 	var status socialWeiboStatus
 	if err = JSON(ctx, c, "https://weibo.com/ajax/statuses/show?id="+url.QueryEscape(id)+"&isGetLongText=true", Headers(cookie, "https://weibo.com"), &status); err != nil {
+		if mobileRes, mobileErr := socialWeiboMobileFallback(ctx, c, id, raw, cookie); mobileErr == nil {
+			return mobileRes, nil
+		} else if _, ok := mobileErr.(*ContentUnavailableError); ok {
+			return nil, mobileErr
+		} else if _, ok := mobileErr.(ContentUnavailableError); ok {
+			return nil, mobileErr
+		}
+		if strings.Contains(err.Error(), "invalid character '<'") {
+			return nil, fmt.Errorf("微博触发访客验证，请在后台配置有效的微博 Cookie")
+		}
 		return nil, err
 	}
 	for current := &status; current != nil; current = current.RetweetedStatus {
@@ -273,6 +286,82 @@ func socialWeiboPicture(r *model.ParseResult, picture map[string]any, kind strin
 	return nil
 }
 
+func socialWeiboMobileFallback(ctx context.Context, c *http.Client, id, raw, cookie string) (*model.ParseResult, error) {
+	h := Headers(cookie, "https://m.weibo.cn/")
+	h["User-Agent"] = mainlandMobileUA
+	h["X-Requested-With"] = "XMLHttpRequest"
+	h["MWeibo-Pwa"] = "1"
+	var payload map[string]any
+	if err := JSON(ctx, c, "https://m.weibo.cn/statuses/show?id="+url.QueryEscape(id), h, &payload); err != nil {
+		return nil, err
+	}
+	if Number(payload["ok"]) == 0 {
+		msg := Text(payload["msg"])
+		errno := Text(payload["errno"])
+		if errno == "20101" || strings.Contains(msg, "不存在") || strings.Contains(msg, "已删除") {
+			return nil, &ContentUnavailableError{Reason: "微博不存在或已删除"}
+		}
+		return nil, fmt.Errorf("微博移动端接口拒绝访问: %s", mainlandFirst(msg, "需要登录 Cookie"))
+	}
+	data := Obj(payload["data"])
+	if len(data) == 0 {
+		return nil, fmt.Errorf("微博移动端接口未返回正文")
+	}
+	r := mainlandResult("weibo", raw)
+	r.Author = Text(Path(data, "user", "screen_name"))
+	if uid, bid := Text(Path(data, "user", "id")), Text(data["bid"]); uid != "" && bid != "" {
+		r.CanonicalURL = "https://weibo.com/" + uid + "/" + bid
+	} else if sid := Text(data["id"]); sid != "" {
+		r.CanonicalURL = "https://m.weibo.cn/detail/" + sid
+	}
+	textHTML := mainlandFirst(Path(data, "longText", "longTextContent"), data["text"])
+	plain := mainlandText(textHTML)
+	for _, m := range socialWeiboHashtag.FindAllString(plain, -1) {
+		if tag := strings.Trim(strings.TrimSpace(m), "#"); tag != "" {
+			r.Tags = append(r.Tags, tag)
+		}
+	}
+	r.Content = socialWeiboText(plain)
+	pics := Array(data["pics"])
+	if len(pics) == 0 {
+		pics = Array(Path(data, "retweeted_status", "pics"))
+	}
+	for _, p := range pics {
+		pic := Obj(p)
+		imgURL := mainlandFirst(Path(pic, "large", "url"), pic["url"])
+		thumb := Text(pic["url"])
+		w, h := Path(pic, "large", "geo", "width"), Path(pic, "large", "geo", "height")
+		if videoSrc := Text(pic["videoSrc"]); videoSrc != "" {
+			if imgURL != "" {
+				r.Media = append(r.Media, model.Media{Kind: "livephoto", URL: mainlandURL(imgURL, raw), VideoURL: mainlandURL(videoSrc, raw), ThumbnailURL: mainlandURL(thumb, raw), Width: int(Number(w)), Height: int(Number(h)), Headers: Headers("", raw)})
+			}
+			continue
+		}
+		mainlandAdd(r, "image", imgURL, map[string]any{"width": w, "height": h, "thumbnail": thumb})
+	}
+	if len(r.Media) == 0 {
+		pageInfo := Obj(data["page_info"])
+		if len(pageInfo) == 0 {
+			pageInfo = Obj(Path(data, "retweeted_status", "page_info"))
+		}
+		if Text(pageInfo["type"]) == "video" {
+			videoURL := mainlandFirst(
+				Path(pageInfo, "urls", "mp4_720p_mp4"),
+				Path(pageInfo, "urls", "mp4_hd_mp4"),
+				Path(pageInfo, "urls", "mp4_ld_mp4"),
+				Path(pageInfo, "media_info", "stream_url_hd"),
+				Path(pageInfo, "media_info", "stream_url"),
+			)
+			cover := mainlandFirst(Path(pageInfo, "page_pic", "url"), pageInfo["page_pic"])
+			dur := Number(Path(pageInfo, "media_info", "duration"))
+			mainlandAdd(r, "video", videoURL, map[string]any{"duration": int(dur), "thumbnail": cover})
+			return mainlandFinish(r, true)
+		}
+	}
+	referenceResultType(r)
+	return mainlandFinish(r, false)
+}
+
 func socialTiebaSign(values url.Values) string {
 	keys := make([]string, 0, len(values))
 	for key := range values {
@@ -382,24 +471,47 @@ func mainlandPipix(ctx context.Context, c *http.Client, raw, cookie string) (*mo
 	if err != nil {
 		return nil, err
 	}
+	var item map[string]any
 	script := doc.Find("script#RENDER_DATA")
-	if script.Length() == 0 {
+	if script.Length() > 0 {
+		decoded, err := url.PathUnescape(script.Text())
+		if err != nil {
+			return nil, fmt.Errorf("皮皮虾解析失败: %w", err)
+		}
+		if !json.Valid([]byte(decoded)) {
+			return nil, fmt.Errorf("皮皮虾解析失败: 分享数据不是有效 JSON")
+		}
+		var state any
+		dec := json.NewDecoder(strings.NewReader(decoded))
+		dec.UseNumber()
+		if err = dec.Decode(&state); err != nil {
+			return nil, fmt.Errorf("皮皮虾解析失败: %w", err)
+		}
+		item = Obj(Path(state, "ppxItemDetail", "item"))
+	} else {
+		// Pipix H5 pages no longer embed RENDER_DATA; fall back to the public item comment API
+		// which includes the complete item object when an item ID is present.
+		idMatch := regexp.MustCompile(`/item/(\d+)`).FindStringSubmatch(final)
+		if len(idMatch) < 2 {
+			idMatch = regexp.MustCompile(`/item/(\d+)`).FindStringSubmatch(raw)
+		}
+		if len(idMatch) >= 2 {
+			endpoint := "https://h5.pipix.com/bds/cell/cell_h5_comment/?cell_id=" + url.QueryEscape(idMatch[1]) + "&aid=1319&app_name=super"
+			if apiBody, _, apiErr := Get(ctx, c, endpoint, Headers(cookie, final)); apiErr == nil {
+				var payload any
+				dec := json.NewDecoder(bytes.NewReader(apiBody))
+				dec.UseNumber()
+				if dec.Decode(&payload) == nil {
+					if comments := Array(Path(payload, "data", "cell_comments")); len(comments) > 0 {
+						item = Obj(Path(comments[0], "comment_info", "item"))
+					}
+				}
+			}
+		}
+	}
+	if len(item) == 0 {
 		return nil, fmt.Errorf("皮皮虾解析失败: 缺少分享数据")
 	}
-	decoded, err := url.PathUnescape(script.Text())
-	if err != nil {
-		return nil, fmt.Errorf("皮皮虾解析失败: %w", err)
-	}
-	if !json.Valid([]byte(decoded)) {
-		return nil, fmt.Errorf("皮皮虾解析失败: 分享数据不是有效 JSON")
-	}
-	var state any
-	dec := json.NewDecoder(strings.NewReader(decoded))
-	dec.UseNumber()
-	if err = dec.Decode(&state); err != nil {
-		return nil, fmt.Errorf("皮皮虾解析失败: %w", err)
-	}
-	item := Obj(Path(state, "ppxItemDetail", "item"))
 	rawType, ok := item["item_type"].(json.Number)
 	itemType := Number(rawType)
 	if !ok || itemType != 1 && itemType != 2 {
@@ -408,6 +520,9 @@ func mainlandPipix(ctx context.Context, c *http.Client, raw, cookie string) (*mo
 	content, ok := item["content"].(string)
 	if !ok {
 		return nil, fmt.Errorf("皮皮虾解析失败: 缺少正文")
+	}
+	if strings.TrimSpace(content) == "" {
+		content = mainlandFirst(Path(item, "share", "title"), Path(item, "video", "text"))
 	}
 	r := mainlandResult("pipix", final)
 	if itemID := strings.TrimSpace(Text(item["item_id_str"])); itemID != "" {
@@ -424,10 +539,16 @@ func mainlandPipix(ctx context.Context, c *http.Client, raw, cookie string) (*mo
 		if len(Array(video["url_list"])) == 0 {
 			video = fallbackVideo
 		}
+		if len(Array(video["url_list"])) == 0 {
+			video = Obj(Path(item, "video", "video_fallback"))
+		}
 		urls := Array(video["url_list"])
 		covers := Array(Path(video, "cover_image", "download_list"))
 		if len(covers) == 0 {
 			covers = Array(Path(fallbackVideo, "cover_image", "download_list"))
+		}
+		if len(covers) == 0 {
+			covers = Array(Path(item, "cover", "download_list"))
 		}
 		if len(urls) == 0 || len(covers) == 0 {
 			return nil, fmt.Errorf("皮皮虾解析失败: 缺少视频或封面")
@@ -471,6 +592,11 @@ func mainlandZuiyou(ctx context.Context, c *http.Client, raw, cookie string) (*m
 	pid := ""
 	if values := u.Query()["pid"]; len(values) > 0 {
 		pid = values[len(values)-1]
+	}
+	if pid == "" {
+		if match := regexp.MustCompile(`^/detail/(\d+)(?:/|$)`).FindStringSubmatch(u.Path); len(match) > 1 {
+			pid = match[1]
+		}
 	}
 	if !regexp.MustCompile(`^\d+$`).MatchString(pid) {
 		return nil, fmt.Errorf("最右链接缺少有效 pid")

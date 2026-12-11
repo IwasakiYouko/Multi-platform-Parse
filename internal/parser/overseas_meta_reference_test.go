@@ -196,6 +196,33 @@ func TestReferenceInstagramMissingCSRFAndMedia(t *testing.T) {
 	}
 }
 
+func TestReferenceInstagramHTTP401RetriesWithCookie(t *testing.T) {
+	queries := 0
+	client := &http.Client{Transport: referenceSocialTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == "https://www.instagram.com/" && req.Method == "GET" {
+			return referenceMetaHomepage(req), nil
+		}
+		queries++
+		if queries == 1 {
+			resp := referenceSocialResponse(req, `{"message":"Please wait"}`)
+			resp.StatusCode = 401
+			return resp, nil
+		}
+		ck, err := req.Cookie("sessionid")
+		if err != nil || ck.Value != "configured-secret" {
+			t.Fatal("HTTP 401 retry lacked configured sessionid")
+		}
+		return referenceSocialResponse(req, `{"data":{"xdt_shortcode_media":{"__typename":"XDTGraphImage","shortcode":"AbC","display_url":"https://cdn.example/photo.jpg","dimensions":{"width":20,"height":30},"caption":"authed"}}}`), nil
+	})}
+	result, err := overseasInstagram(context.Background(), client, "https://www.instagram.com/p/AbC/", "sessionid=configured-secret; csrftoken=configured-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queries != 2 || len(result.Media) != 1 || result.Content != "authed" {
+		t.Fatalf("unexpected HTTP 401 cookie retry result: queries=%d result=%+v", queries, result)
+	}
+}
+
 func referenceThreadsVariables(t *testing.T, req *http.Request, token string) {
 	t.Helper()
 	vars := referenceMetaVariables(t, req, "threads.com", "27419285281047858", token)

@@ -162,3 +162,48 @@ func TestReferenceTikTokBoundedWAFAndMissingMedia(t *testing.T) {
 		}
 	}
 }
+
+func TestReferenceTikTokForwardsOnlyChainTokenToOfficialCDN(t *testing.T) {
+	client := &http.Client{Transport: referenceSocialTransport(func(req *http.Request) (*http.Response, error) {
+		resp := referenceSocialResponse(req, referenceTikTokItem(`{"id":"123","video":{"playAddr":"https://v16-webapp-prime.tiktok.com/video/tos/v.mp4"}}`))
+		resp.Header.Add("Set-Cookie", "tt_chain_token=chain_abc; Domain=.tiktok.com; Path=/; Secure")
+		resp.Header.Add("Set-Cookie", "ttwid=other_val; Domain=.tiktok.com; Path=/; Secure")
+		return resp, nil
+	})}
+	result, err := overseasTikTok(context.Background(), client, "https://www.tiktok.com/@author/video/123", "sessionid=secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.Media[0].Headers["Cookie"]; got != "tt_chain_token=chain_abc" {
+		t.Fatalf("expected only tt_chain_token forwarded to official TikTok CDN, got %q", got)
+	}
+}
+
+func TestReferenceTikTokVideoPreservesCDNBackups(t *testing.T) {
+	video := map[string]any{
+		"bitrateInfo": []any{
+			map[string]any{
+				"Bitrate": float64(1000),
+				"PlayAddr": map[string]any{
+					"Width":  float64(720),
+					"Height": float64(1280),
+					"UrlList": []any{
+						"https://v16-webapp-prime.tiktok.com/video/tos/a.mp4",
+						"https://v19-webapp-prime.tiktok.com/video/tos/b.mp4",
+						"https://www.tiktok.com/aweme/v1/play/?item_id=123",
+					},
+				},
+			},
+		},
+	}
+	media, err := tikTokVideo(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if media.URL != "https://www.tiktok.com/aweme/v1/play/?item_id=123" {
+		t.Fatalf("unexpected primary: %q", media.URL)
+	}
+	if len(media.BackupURLs) != 2 || media.BackupURLs[0] != "https://v16-webapp-prime.tiktok.com/video/tos/a.mp4" {
+		t.Fatalf("expected direct CDN URLs preserved as BackupURLs, got %#v", media.BackupURLs)
+	}
+}

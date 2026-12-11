@@ -205,7 +205,9 @@ func mainlandDouban(ctx context.Context, c *http.Client, raw, cookie string) (*m
 			return nil, err
 		}
 	}
-	if u.Hostname() != "douban.com" && u.Hostname() != "www.douban.com" && u.Hostname() != "m.douban.com" {
+	switch strings.ToLower(u.Hostname()) {
+	case "douban.com", "www.douban.com", "m.douban.com", "movie.douban.com", "book.douban.com", "music.douban.com":
+	default:
 		return nil, fmt.Errorf("豆瓣分享链接未跳转到受支持的豆瓣页面")
 	}
 	r := mainlandResult("douban", articleCanonical(raw))
@@ -239,30 +241,44 @@ func mainlandDouban(ctx context.Context, c *http.Client, raw, cookie string) (*m
 				"width": video["video_width"], "height": video["video_height"],
 			})
 		}
-		for _, photo := range Array(Path(v, "photos")) {
-			image := Obj(Path(photo, "image"))
-			normal := Obj(image["normal"])
-			video := Obj(image["video"])
-			if Text(image["is_animated"]) == "true" && Text(video["url"]) != "" {
-				mainlandAdd(r, "gif", Text(video["url"]), map[string]any{
-					"width": video["width"], "height": video["height"], "thumbnail": normal["url"],
-				})
-				continue
-			}
-			large := Obj(image["large"])
-			if len(large) == 0 {
-				large = normal
-			}
-			mainlandAdd(r, "image", Text(large["url"]), map[string]any{
-				"width": large["width"], "height": large["height"], "thumbnail": normal["url"],
-			})
-		}
+		articleDoubanAddPhotos(r, Array(Path(v, "photos")))
 		articleDoubanHeaders(r)
 		return articleFinish(r, false)
 	}
-	// Preserve the existing note/review extension; upstream only guarantees group topics.
-	if !regexp.MustCompile(`^/(?:note|review)/\d+(?:/|$)`).MatchString(u.Path) {
+	// Preserve the existing note/review extension; prefer the mobile rexxar JSON API
+	// (desktop HTML is frequently anti-bot gated) and fall back to HTML scraping.
+	noteMatch := regexp.MustCompile(`^/(note|review)/(\d+)(?:/|$)`).FindStringSubmatch(u.Path)
+	if len(noteMatch) == 0 {
 		return nil, fmt.Errorf("豆瓣支持小组话题、日记和评论链接")
+	}
+	var v any
+	endpoint := "https://m.douban.com/rexxar/api/v2/" + noteMatch[1] + "/" + noteMatch[2]
+	if apiErr := articleDoubanJSON(ctx, c, endpoint, h, &v); apiErr == nil {
+		if obj, ok := v.(map[string]any); ok {
+			if message := mainlandFirst(obj["localized_message"], obj["msg"]); message != "" && obj["content"] == nil {
+				return nil, fmt.Errorf("豆瓣解析失败: %s", message)
+			}
+			content := Text(obj["content"])
+			photos := Array(obj["photos"])
+			if content != "" || len(photos) > 0 {
+				r.Title = Text(obj["title"])
+				r.Author = mainlandFirst(Path(obj, "author", "name"), Path(obj, "user", "name"))
+				if err := mainlandBody(r, content); err != nil {
+					return nil, err
+				}
+				if video := Obj(obj["video_info"]); Text(video["video_url"]) != "" {
+					mainlandAdd(r, "video", Text(video["video_url"]), map[string]any{
+						"thumbnail": video["cover_url"], "duration": articleDoubanDuration(video["duration"]),
+						"width": video["video_width"], "height": video["video_height"],
+					})
+				}
+				articleDoubanAddPhotos(r, photos)
+				referenceSetHTML(r, content)
+				r.Type = "article"
+				articleDoubanHeaders(r)
+				return articleFinish(r, false)
+			}
+		}
 	}
 	b, final, err := Get(ctx, c, raw, h)
 	if err != nil {
@@ -290,6 +306,27 @@ func mainlandDouban(ctx context.Context, c *http.Client, raw, cookie string) (*m
 	r.Type = "article"
 	articleDoubanHeaders(r)
 	return articleFinish(r, body.Find("video").Length() > 0)
+}
+
+func articleDoubanAddPhotos(r *model.ParseResult, photos []any) {
+	for _, photo := range photos {
+		image := Obj(Path(photo, "image"))
+		normal := Obj(image["normal"])
+		video := Obj(image["video"])
+		if Text(image["is_animated"]) == "true" && Text(video["url"]) != "" {
+			mainlandAdd(r, "gif", Text(video["url"]), map[string]any{
+				"width": video["width"], "height": video["height"], "thumbnail": normal["url"],
+			})
+			continue
+		}
+		large := Obj(image["large"])
+		if len(large) == 0 {
+			large = normal
+		}
+		mainlandAdd(r, "image", Text(large["url"]), map[string]any{
+			"width": large["width"], "height": large["height"], "thumbnail": normal["url"],
+		})
+	}
 }
 
 func mainlandBangumi(ctx context.Context, c *http.Client, raw, cookie string) (*model.ParseResult, error) {

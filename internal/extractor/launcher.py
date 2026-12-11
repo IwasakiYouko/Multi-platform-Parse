@@ -129,7 +129,10 @@ class Policy:
         elif event in {"os.remove", "os.rmdir", "os.mkdir", "os.chmod", "os.truncate", "os.utime"}:
             path = args[0]
             if not isinstance(path, int):
-                self.local(os.fsdecode(path))
+                decoded = os.fsdecode(path)
+                # Allow idempotent os.makedirs(self.root, exist_ok=True) on the already-created stage root.
+                if not (event == "os.mkdir" and os.path.realpath(os.path.abspath(decoded)) == self.root and os.path.isdir(self.root)):
+                    self.local(decoded)
             # dir_fd opens must not silently reinterpret an already checked pathname.
             if event in {"os.remove", "os.rmdir", "os.mkdir"} and args[-1] not in (None, -1):
                 raise PolicyError()
@@ -364,7 +367,22 @@ def execute(request):
         "writeautomaticsub":False, "getcomments":False,
     }
     if request["mode"] == "download":
-        opts["format_sort"] = ["+codec:h264", "filesize~500M"]
+        target = request["limit"]
+        if target >= 16 << 20:
+            # Reserve working headroom for separate video/audio streams + merged output
+            # so yt-dlp picks a resolution that fits the configured MaxBytes instead of
+            # downloading an oversized stream only to exceed the budget or output cap.
+            target = min(target // 3, 500 << 20)
+        v_max = max(1, int(target * 0.85))
+        a_max = max(1, int(target * 0.25))
+        opts["format"] = (
+            f"bv*[vcodec^=avc][filesize<={v_max}]+ba[acodec^=mp4a][filesize<={a_max}]"
+            f"/bv*[vcodec^=avc][filesize_approx<={v_max}]+ba[acodec^=mp4a]"
+            f"/bv*[filesize<={v_max}]+ba[filesize<={a_max}]"
+            f"/bv*[filesize_approx<={v_max}]+ba"
+            f"/b[filesize<={target}]/b[filesize_approx<={target}]/bv*+ba/b"
+        )
+        opts["format_sort"] = ["+codec:h264", "proto:https", f"filesize~{target}"]
 
     class NoReextractDL(yt_dlp.YoutubeDL):
         def download(self, *args, **kwargs):

@@ -93,7 +93,7 @@ export const Shell: React.FC<{ children: React.ReactNode }> = ({ children }) => 
           <div className="brand-meta">
             <strong>MultiParse</strong>
             <div className="row-gap-sm">
-              <span className="badge badge-neutral">v{status?.version || '2.3.0'}</span>
+              <span className="badge badge-neutral">v{status?.version || '2.3.1'}</span>
               {revision > 0 ? <span className="badge badge-info mono">rev #{revision}</span> : null}
             </div>
           </div>

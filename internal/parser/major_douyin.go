@@ -691,56 +691,153 @@ func majorDouyinState(page []byte, id string) map[string]any {
 	return nil
 }
 
-// majorDouyinVideo selects the best watermark-free video stream from a Douyin video object.
+// isDouyinUnsupportedCodec reports whether a Douyin stream uses ByteVC2/VVC (H.266),
+// which standard ffmpeg builds cannot decode.
+func isDouyinUnsupportedCodec(rate map[string]any, urls []string) bool {
+	if rate != nil {
+		if Number(rate["is_bytevc1"]) >= 2 || Number(rate["is_h265"]) >= 2 {
+			return true
+		}
+		gear := strings.ToLower(Text(rate["gear_name"]))
+		if strings.Contains(gear, "bytevc2") || strings.Contains(gear, "bvc2") || strings.Contains(gear, "h266") || strings.Contains(gear, "vvc") {
+			return true
+		}
+	}
+	if len(urls) > 0 {
+		allBVC2 := true
+		for _, raw := range urls {
+			u, err := url.Parse(raw)
+			if err != nil || u.Query().Get("cs") != "5" {
+				allBVC2 = false
+				break
+			}
+		}
+		if allBVC2 {
+			return true
+		}
+	}
+	return false
+}
+
+func majorDouyinExtractURLs(addr map[string]any) []string {
+	urls := majorURLs(addr["url_list"])
+	if len(urls) == 0 {
+		urls = majorURLs(addr["urlList"])
+	}
+	if len(urls) == 0 {
+		if direct := majorURL(addr); direct != "" {
+			urls = []string{direct}
+		}
+	}
+	return urls
+}
+
+// majorDouyinVideo selects the best watermark-free decodable video stream from a Douyin video object.
 func majorDouyinVideo(video map[string]any, headers map[string]string) (model.Media, error) {
 	rates := Array(video["bit_rate"])
 	if len(rates) == 0 {
 		rates = Array(video["bitRateList"])
 	}
-	best := Obj(video["play_addr"])
-	if len(best) == 0 {
-		best = Obj(video["playAddr"])
+	type douyinCandidate struct {
+		addr  map[string]any
+		urls  []string
+		score float64
 	}
-	score := -1.0
+	var compatible, fallback []douyinCandidate
+	addCandidate := func(addr map[string]any, rate map[string]any, codecBonus float64) {
+		if len(addr) == 0 {
+			return
+		}
+		urls := majorDouyinExtractURLs(addr)
+		if len(urls) == 0 {
+			return
+		}
+		pixels := Number(addr["width"]) * Number(addr["height"])
+		if pixels == 0 {
+			pixels = Number(video["width"]) * Number(video["height"])
+		}
+		br := 0.0
+		if rate != nil {
+			br = Number(rate["bit_rate"]) / 1e9
+		}
+		cand := douyinCandidate{addr: addr, urls: urls, score: codecBonus + pixels + br}
+		if isDouyinUnsupportedCodec(rate, urls) {
+			fallback = append(fallback, cand)
+			return
+		}
+		compatible = append(compatible, cand)
+	}
+
 	for _, v := range rates {
 		rate := Obj(v)
 		addr := Obj(rate["play_addr"])
 		if len(addr) == 0 {
 			addr = Obj(rate["playAddr"])
 		}
-		if majorURL(addr) == "" {
-			continue
-		}
-		n := Number(addr["width"]) * Number(addr["height"])
+		bonus := 1e9 // H.265 / ByteVC1
 		if Number(rate["is_bytevc1"]) == 0 && Number(rate["is_h265"]) == 0 {
-			n += 1e12
+			bonus = 1e12 // H.264 preferred for zero-transcode compatibility
 		}
 		if rate["is_story_play"] == true {
-			n += 1e15
+			bonus += 1e15
 		}
-		if n > score {
-			score = n
-			best = addr
+		addCandidate(addr, rate, bonus)
+	}
+	if h264 := Obj(video["play_addr_h264"]); len(h264) > 0 {
+		addCandidate(h264, nil, 1e12)
+	}
+	if h265 := Obj(video["play_addr_265"]); len(h265) > 0 {
+		addCandidate(h265, nil, 1e9)
+	}
+	defaultAddr := Obj(video["play_addr"])
+	if len(defaultAddr) == 0 {
+		defaultAddr = Obj(video["playAddr"])
+	}
+	if len(defaultAddr) > 0 {
+		addCandidate(defaultAddr, nil, 1e11)
+	}
+
+	pool := compatible
+	if len(pool) == 0 {
+		pool = fallback
+	}
+	if len(pool) == 0 {
+		return model.Media{}, fmt.Errorf("抖音视频没有播放地址；封面不是视频")
+	}
+	bestIdx := 0
+	for i := 1; i < len(pool); i++ {
+		if pool[i].score > pool[bestIdx].score {
+			bestIdx = i
 		}
 	}
-	urls := majorURLs(best["url_list"])
-	if len(urls) == 0 {
-		urls = majorURLs(best["urlList"])
+	best := pool[bestIdx].addr
+
+	var urls []string
+	seen := map[string]bool{}
+	appendNormalized := func(list []string) {
+		for _, raw := range list {
+			if len(urls) >= 9 {
+				return
+			}
+			u, err := url.Parse(raw)
+			if err == nil {
+				u.Path = strings.ReplaceAll(u.Path, "/playwm/", "/play/")
+				raw = u.String()
+			}
+			if raw != "" && !seen[raw] {
+				seen[raw] = true
+				urls = append(urls, raw)
+			}
+		}
 	}
-	if len(urls) == 0 {
-		if direct := majorURL(best); direct != "" {
-			urls = []string{direct}
+	appendNormalized(pool[bestIdx].urls)
+	for i, cand := range pool {
+		if i != bestIdx {
+			appendNormalized(cand.urls)
 		}
 	}
 	if len(urls) == 0 {
 		return model.Media{}, fmt.Errorf("抖音视频没有播放地址；封面不是视频")
-	}
-	for i, raw := range urls {
-		u, err := url.Parse(raw)
-		if err == nil {
-			u.Path = strings.ReplaceAll(u.Path, "/playwm/", "/play/")
-			urls[i] = u.String()
-		}
 	}
 	cover := majorURL(video["origin_cover"])
 	if cover == "" {

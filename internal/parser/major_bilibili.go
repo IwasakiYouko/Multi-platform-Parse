@@ -77,7 +77,27 @@ func majorBilibili(ctx context.Context, c *http.Client, raw, cookie string) (*mo
 		u = next
 	}
 	if strings.HasPrefix(u.Path, "/read/") {
+		cvID := ""
+		if cvMatch := regexp.MustCompile(`(?i)^/read/cv(\d+)(?:/|$)`).FindStringSubmatch(u.Path); len(cvMatch) > 1 {
+			cvID = cvMatch[1]
+		} else if qID := u.Query().Get("id"); regexp.MustCompile(`^\d+$`).MatchString(qID) {
+			cvID = qID
+		}
+		if cvID != "" {
+			if opusID, opusURL := majorBiliResolveCVToOpus(ctx, c, cvID, cookie); opusID != "" {
+				if r, dynErr := majorBiliDynamic(ctx, c, opusID, opusURL, cookie, 0); dynErr == nil {
+					r.SourceURL = source
+					r.CanonicalURL = "https://www.bilibili.com/opus/" + opusID
+					return r, nil
+				}
+			}
+		}
 		r, e := Page(ctx, c, raw, cookie)
+		if e != nil && cvID != "" {
+			if fallback, fbErr := majorBiliArticleViewInfo(ctx, c, cvID, source, raw, cookie); fbErr == nil {
+				return fallback, nil
+			}
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -119,6 +139,16 @@ func majorBiliVideo(ctx context.Context, c *http.Client, raw, cookie string) (*m
 		query.Set("aid", av[1])
 	} else {
 		return nil, fmt.Errorf("哔哩哔哩链接缺少有效 BV/av 视频 ID（不支持付费番剧）")
+	}
+	// Pre-fetch a fresh anonymous buvid3/buvid4 fingerprint before calling view/playurl
+	// so requests without a configured Cookie avoid HTTP 412 risk-control rejections,
+	// while preserving any user-supplied SESSDATA.
+	if fingerprint, e := majorBiliAPI(ctx, c, "https://api.bilibili.com/x/frontend/finger/spi", cookie, raw); e == nil {
+		for _, pair := range [][2]string{{"buvid3", "b_3"}, {"buvid4", "b_4"}} {
+			if Text(fingerprint[pair[1]]) != "" {
+				cookie = majorSetCookie(cookie, pair[0], Text(fingerprint[pair[1]]))
+			}
+		}
 	}
 	view, err := majorBiliAPI(ctx, c, "https://api.bilibili.com/x/web-interface/view?"+query.Encode(), cookie, raw)
 	if err != nil {
@@ -170,15 +200,6 @@ func majorBiliVideo(ctx context.Context, c *http.Client, raw, cookie string) (*m
 	cid := Text(selected["cid"])
 	if cid == "" {
 		return nil, fmt.Errorf("哔哩哔哩视频缺少 cid")
-	}
-	// A fresh anonymous fingerprint avoids stale buvid values, without discarding the user's session.
-	fingerprint, e := majorBiliAPI(ctx, c, "https://api.bilibili.com/x/frontend/finger/spi", cookie, raw)
-	if e == nil {
-		for _, pair := range [][2]string{{"buvid3", "b_3"}, {"buvid4", "b_4"}} {
-			if Text(fingerprint[pair[1]]) != "" {
-				cookie = majorSetCookie(cookie, pair[0], Text(fingerprint[pair[1]]))
-			}
-		}
 	}
 	playQuery := url.Values{}
 	if bv := Text(view["bvid"]); majorBiliBV.FindString(bv) == bv && bv != "" {
@@ -374,6 +395,38 @@ func isBiliPCDNHost(raw string) bool {
 	return strings.Contains(host, ".mcdn.bilivideo.") || strings.HasSuffix(host, ".szbdyd.com") || host == "szbdyd.com"
 }
 
+func isBiliOverseasMirrorHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return strings.HasSuffix(host, ".akamaized.net") ||
+		(strings.HasSuffix(host, ".bilivideo.com") && strings.Contains(host, "ov."))
+}
+
+func majorBiliStandardMirrors(raw string) []string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return nil
+	}
+	if !strings.HasPrefix(u.Path, "/upgcxcode/") && !strings.HasPrefix(u.Path, "/v1/") {
+		return nil
+	}
+	mirrors := []string{
+		"upos-sz-mirrorcos.bilivideo.com",
+		"upos-sz-mirrorali.bilivideo.com",
+		"upos-sz-mirrorhw.bilivideo.com",
+	}
+	out := make([]string, 0, len(mirrors))
+	for _, host := range mirrors {
+		copied := *u
+		copied.Host = host
+		out = append(out, copied.String())
+	}
+	return out
+}
+
 func majorBiliSelectStreamURLs(track map[string]any) (string, []string) {
 	if len(track) == 0 {
 		return "", nil
@@ -395,6 +448,20 @@ func majorBiliSelectStreamURLs(track map[string]any) (string, []string) {
 	}
 	if len(all) == 0 {
 		return "", nil
+	}
+	// Overseas Akamai/*ov mirrors frequently return HTTP 403/567 for DASH segments while
+	// Bilibili's standard upos mirrors accept the exact same signed path/query.
+	hasOverseas := false
+	for _, u := range all {
+		if isBiliOverseasMirrorHost(u) {
+			hasOverseas = true
+			break
+		}
+	}
+	if hasOverseas {
+		for _, m := range majorBiliStandardMirrors(all[0]) {
+			add(m)
+		}
 	}
 	// Deprioritize flaky residential PCDN (*.mcdn.bilivideo.*, *.szbdyd.com) when official mirror CDNs exist.
 	if isBiliPCDNHost(all[0]) && len(all) > 1 {
@@ -531,5 +598,87 @@ func majorBiliDynamic(ctx context.Context, c *http.Client, id, raw, cookie strin
 		return nil, fmt.Errorf("哔哩哔哩动态内容不可见、已删除或类型不受支持")
 	}
 	majorResultType(r)
+	return r, nil
+}
+
+func majorBiliResolveCVToOpus(ctx context.Context, c *http.Client, cvID, cookie string) (string, string) {
+	mobileURL := "https://www.bilibili.com/read/mobile?id=" + cvID
+	noFollow := *c
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	mh := majorHeaders(cookie, "https://www.bilibili.com/", mobileURL, "bilibili.com")
+	mh["User-Agent"] = majorMobileUA
+	// Bilibili's /read/mobile edge servers serve an A/B split between 302 -> /opus/<id>
+	// and a client-side SPA shell; a few lightweight redirect-only checks reliably resolve
+	// opus-migrated CV articles.
+	for range 4 {
+		if ctx.Err() != nil {
+			return "", ""
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, mobileURL, nil)
+		if err != nil {
+			return "", ""
+		}
+		for k, v := range mh {
+			req.Header.Set(k, v)
+		}
+		resp, err := noFollow.Do(req)
+		if err != nil {
+			return "", ""
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if base, err := url.Parse(mobileURL); err == nil && loc != "" {
+				if next, err := url.Parse(loc); err == nil {
+					next = base.ResolveReference(next)
+					if (next.Hostname() == "bilibili.com" || strings.HasSuffix(next.Hostname(), ".bilibili.com")) && strings.HasPrefix(next.Path, "/opus/") {
+						if m := majorBiliDynamicID.FindStringSubmatch(next.Path); m != nil {
+							return m[1], next.String()
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+func majorBiliArticleViewInfo(ctx context.Context, c *http.Client, cvID, source, raw, cookie string) (*model.ParseResult, error) {
+	data, err := majorBiliAPI(ctx, c, "https://api.bilibili.com/x/article/viewinfo?id="+url.QueryEscape(cvID), cookie, raw)
+	if err != nil {
+		return nil, err
+	}
+	title := strings.TrimSpace(Text(data["title"]))
+	author := strings.TrimSpace(Text(data["author_name"]))
+	r := &model.ParseResult{
+		Platform:     "bilibili",
+		SourceURL:    source,
+		CanonicalURL: "https://www.bilibili.com/read/cv" + cvID,
+		Title:        title,
+		Author:       author,
+		Content:      title,
+		CoverURL:     majorURL(data["banner_url"]),
+		Type:         "article",
+		Headers:      majorMediaHeaders("https://www.bilibili.com/"),
+	}
+	seen := map[string]bool{}
+	addImg := func(rawURL string) {
+		u := majorURL(rawURL)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			r.Media = append(r.Media, model.Media{Kind: "image", URL: u, Headers: r.Headers})
+		}
+	}
+	for _, field := range []string{"origin_image_urls", "image_urls"} {
+		for _, item := range Array(data[field]) {
+			addImg(Text(item))
+		}
+	}
+	if len(r.Media) == 0 && r.CoverURL != "" {
+		addImg(r.CoverURL)
+	}
+	if r.Title == "" && len(r.Media) == 0 {
+		return nil, fmt.Errorf("哔哩哔哩专栏未返回有效内容")
+	}
 	return r, nil
 }

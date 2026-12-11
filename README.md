@@ -7,6 +7,8 @@ Go 主程序的多平台链接解析工具。接收 NapCat 的 OneBot v11 反向
 
 除保留原生实现的哔哩哔哩（含 WBI 签名回退）外，其余平台（含抖音移动端设备池与日常回退）以 ParseHub **2.3.15** 为迁移基线。YouTube、Facebook、Snapchat 由 Go 调用固定版本的 yt-dlp/EJS/Deno；其他平台使用原生 Go 适配器，不需要部署外部服务。FFmpeg/ffprobe 负责本地媒体处理；运行镜像基于 **Alpine Linux (`alpine:3.24`)** 单容器构建，面向 **Linux amd64**，默认使用 Docker Engine 的 **host 网络**。
 
+**v2.3.1 全面修复全平台实测中发现的网络与解析问题：实现双栈并发建连（Happy Eyeballs），彻底解决默认 Docker 桥接网络下的 IPv6 黑洞超时；修复 B站视频 412、海外镜像 403/567 自动切换标准镜像及专栏 `/read/cv` 自动解析；修复抖音 ByteVC2 不可解码流、TikTok 视频匿名播放凭证与直连 CDN 备用回退、YouTube 按容量上限自动选流、Facebook `/watch/?v=` 与 Snapchat `/spotlight/` 路径校验、豆瓣影评/日记移动接口直取、皮皮虾公开接口回退、最右 `/detail/` 提取、小红书短链安全升级 HTTPS 与 `rednote.com` 支持、微博移动端回退与 Instagram 401 自动重试已配置 Cookie。**
+
 **v2.3.0 全面重构管理后台为 Vite + React + TypeScript 嵌入式控制台，并打通全链路「参数修改即时生效」热更新引擎：支持领域级 `PATCH` 即时生效与回执反馈、10 分钟 Sudo 短期安全提权、SSE 实时事件推送、最近 25 次加密配置快照与一键回滚、调低磁盘上限自动 LRU 淘汰旧缓存、修改 Cookie 自动失效旧缓存、并发上限调高即时唤醒等待任务、TLS 证书原地热重载与防自锁预检。从旧版升级只需保留 `app-data` 数据卷并更新镜像标签，数据库与配置将自动平滑迁移。**
 
 ## 快速开始：使用 GitHub Release
@@ -17,13 +19,13 @@ Release 提供由 GitHub Actions 构建的单容器 Alpine 镜像归档，无需
 mkdir -p multiparse/certs
 cd multiparse
 
-RELEASE=https://github.com/IwasakiYouko/Multi-platform-Parse/releases/download/v2.3.0
-for file in compose.yaml alpine-packages.txt multi-platform-parse-v2.3.0-linux-amd64.tar.gz SHA256SUMS; do
+RELEASE=https://github.com/IwasakiYouko/Multi-platform-Parse/releases/download/v2.3.1
+for file in compose.yaml alpine-packages.txt multi-platform-parse-v2.3.1-linux-amd64.tar.gz SHA256SUMS; do
   curl --fail --location --remote-name "$RELEASE/$file"
 done
 curl --fail --location --output .env.example "$RELEASE/default.env.example"
 sha256sum --check SHA256SUMS
-docker load --input multi-platform-parse-v2.3.0-linux-amd64.tar.gz
+docker load --input multi-platform-parse-v2.3.1-linux-amd64.tar.gz
 cp .env.example .env
 docker compose up -d --wait
 ```
@@ -52,7 +54,7 @@ name: multiparse
 
 services:
   app:
-    image: ghcr.io/iwasakiyouko/multi-platform-parse:${IMAGE_TAG:-2.3.0}
+    image: ghcr.io/iwasakiyouko/multi-platform-parse:${IMAGE_TAG:-2.3.1}
     network_mode: host
     restart: unless-stopped
     init: true
@@ -88,7 +90,7 @@ volumes:
   media:
 ```
 
-**从旧版升级至 v2.3.0**：先停止旧版服务（`docker compose down --remove-orphans`，**切勿加 `-v`**），使用新版 `compose.yaml` 与 `IMAGE_TAG=2.3.0` 执行 `docker compose up -d --wait`。启动时程序会自动迁移数据库表与配置架构并保留既有自定义策略。
+**从旧版升级至 v2.3.1**：先停止旧版服务（`docker compose down --remove-orphans`，**切勿加 `-v`**），使用新版 `compose.yaml` 与 `IMAGE_TAG=2.3.1` 执行 `docker compose up -d --wait`。启动时程序会自动迁移数据库表与配置架构并保留既有自定义策略。
 
 ### 可选添加项
 
@@ -99,7 +101,7 @@ volumes:
 写入与 Compose 同目录的 `.env`：
 
 ```dotenv
-IMAGE_TAG=2.3.0
+IMAGE_TAG=2.3.1
 LISTEN_ADDR=::
 START_PORT=10492
 EXTERNAL_URL=
@@ -140,7 +142,7 @@ volumes:
 镜像地址：
 
 ```text
-ghcr.io/iwasakiyouko/multi-platform-parse:2.3.0
+ghcr.io/iwasakiyouko/multi-platform-parse:2.3.1
 ```
 
 本仓库镜像已公开，可匿名拉取。Release 的环境变量附件使用 `default.env.example` 名称，快速开始命令将其保存为本地 `.env.example` 后校验和使用。

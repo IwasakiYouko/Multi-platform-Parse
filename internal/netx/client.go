@@ -238,6 +238,134 @@ func (p *connectionPolicy) resolve(ctx context.Context, host string) ([]netip.Ad
 	return validateIPs(ips)
 }
 
+const happyEyeballsDelay = 250 * time.Millisecond
+
+func splitAddressFamilies(ips []netip.Addr) (primaries, fallbacks []netip.Addr) {
+	if len(ips) == 0 {
+		return nil, nil
+	}
+	primaryV4 := ips[0].Is4()
+	for _, ip := range ips {
+		if ip.Is4() == primaryV4 {
+			primaries = append(primaries, ip)
+		} else {
+			fallbacks = append(fallbacks, ip)
+		}
+	}
+	return primaries, fallbacks
+}
+
+func dialSerial(ctx context.Context, network, port string, ips []netip.Addr, dialAddr func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	var last error
+	for i, ip := range ips {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if len(ips) > 1 {
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				share := remaining / time.Duration(len(ips)-i)
+				if share < 2*time.Second {
+					share = 2 * time.Second
+				}
+				if share < remaining {
+					attemptCtx, cancel = context.WithTimeout(ctx, share)
+				}
+			} else {
+				attemptCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+			}
+		}
+		target := net.JoinHostPort(ip.String(), port)
+		conn, err := dialAddr(attemptCtx, network, target)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+	}
+	if last == nil {
+		return nil, errors.New("目标DNS未返回IP地址")
+	}
+	return nil, last
+}
+
+func dialParallel(ctx context.Context, network, port string, primaries, fallbacks []netip.Addr, delay time.Duration, dialAddr func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	if len(fallbacks) == 0 {
+		return dialSerial(ctx, network, port, primaries, dialAddr)
+	}
+	type dialResult struct {
+		conn    net.Conn
+		err     error
+		primary bool
+		done    bool
+	}
+	returned := make(chan struct{})
+	defer close(returned)
+	results := make(chan dialResult)
+	primaryCtx, cancelPrimary := context.WithCancel(ctx)
+	defer cancelPrimary()
+	fallbackCtx, cancelFallback := context.WithCancel(ctx)
+	defer cancelFallback()
+
+	startRacer := func(racerCtx context.Context, primary bool, addrs []netip.Addr) {
+		go func() {
+			conn, err := dialSerial(racerCtx, network, port, addrs, dialAddr)
+			select {
+			case results <- dialResult{conn: conn, err: err, primary: primary, done: true}:
+			case <-returned:
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+
+	startRacer(primaryCtx, true, primaries)
+	fallbackTimer := time.NewTimer(delay)
+	defer fallbackTimer.Stop()
+
+	var primaryRes, fallbackRes dialResult
+	fallbackStarted := false
+	for {
+		var timerC <-chan time.Time
+		if !fallbackStarted {
+			timerC = fallbackTimer.C
+		}
+		select {
+		case <-timerC:
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			fallbackStarted = true
+			startRacer(fallbackCtx, false, fallbacks)
+		case res := <-results:
+			if res.err == nil {
+				return res.conn, nil
+			}
+			if res.primary {
+				primaryRes = res
+			} else {
+				fallbackRes = res
+			}
+			if primaryRes.done && fallbackRes.done {
+				return nil, primaryRes.err
+			}
+			if res.primary && !fallbackStarted {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				fallbackTimer.Stop()
+				fallbackStarted = true
+				startRacer(fallbackCtx, false, fallbacks)
+			}
+		}
+	}
+}
+
 func (p *connectionPolicy) dial(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -247,24 +375,19 @@ func (p *connectionPolicy) dial(ctx context.Context, network, address string) (n
 	if err != nil {
 		return nil, err
 	}
-	var last error
-	for _, ip := range ips {
+	dialAddr := p.direct.DialContext
+	if p.proxyURL != nil {
+		dialAddr = p.tunnel
+	}
+	primaries, fallbacks := splitAddressFamilies(ips)
+	conn, err := dialParallel(ctx, network, port, primaries, fallbacks, happyEyeballsDelay, dialAddr)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		target := net.JoinHostPort(ip.String(), port)
-		var conn net.Conn
-		if p.proxyURL == nil {
-			conn, err = p.direct.DialContext(ctx, network, target)
-		} else {
-			conn, err = p.tunnel(ctx, network, target)
-		}
-		if err == nil {
-			return conn, nil
-		}
-		last = err
+		return nil, fmt.Errorf("目标连接失败: %w", err)
 	}
-	return nil, fmt.Errorf("目标连接失败: %w", last)
+	return conn, nil
 }
 
 func (p *connectionPolicy) tunnel(ctx context.Context, network, address string) (net.Conn, error) {

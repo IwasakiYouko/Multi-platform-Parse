@@ -170,12 +170,18 @@ type probeResult struct {
 }
 
 func (r probeResult) video() *probeStream {
+	var first *probeStream
 	for i := range r.Streams {
 		if r.Streams[i].CodecType == "video" {
-			return &r.Streams[i]
+			if r.Streams[i].CodecName != "" && r.Streams[i].CodecName != "none" {
+				return &r.Streams[i]
+			}
+			if first == nil {
+				first = &r.Streams[i]
+			}
 		}
 	}
-	return nil
+	return first
 }
 func (r probeResult) audio() *probeStream {
 	for i := range r.Streams {
@@ -506,6 +512,9 @@ func (p *preparation) prepareDownloaded(ctx context.Context, item model.Media, i
 	audio := info.audio()
 	if video == nil && audio == nil {
 		return empty, errors.New("下载内容不含音视频")
+	}
+	if video != nil && (video.CodecName == "" || video.CodecName == "none") {
+		return empty, errors.New("视频编码格式不受ffmpeg支持")
 	}
 	if item.Kind == "image" && !hls {
 		if video == nil || audio != nil {

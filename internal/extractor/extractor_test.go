@@ -27,8 +27,10 @@ func TestReferenceURLNormalization(t *testing.T) {
 		{"youtube", "https://m.youtube.com/watch?v=abc&list=PL1&index=2&feature=share#time", "https://www.youtube.com/watch?index=2&list=PL1&v=abc"},
 		{"youtube", "https://youtu.be/abc?si=tracking", "https://youtu.be/abc"},
 		{"facebook", "www.facebook.com/watch?v=123&ref=share", "https://www.facebook.com/watch?v=123"},
+		{"facebook", "https://www.facebook.com/watch/?v=123&ref=share", "https://www.facebook.com/watch/?v=123"},
 		{"facebook", "https://www.facebook.com/author/videos/123/?mibextid=tracking", "https://www.facebook.com/author/videos/123/"},
 		{"snapchat", "https://www.snapchat.com/@name/spotlight/abc?share_id=tracking", "https://www.snapchat.com/@name/spotlight/abc"},
+		{"snapchat", "https://www.snapchat.com/spotlight/abc?share_id=tracking", "https://www.snapchat.com/spotlight/abc"},
 	}
 	for _, c := range cases {
 		got, err := Normalize(c.platform, c.input)
@@ -43,8 +45,9 @@ func TestReferenceURLNormalization(t *testing.T) {
 		{"youtube", "https://youtube.com/live/123"},
 		{"youtube", "https://youtube.com/post/123"},
 		{"facebook", "https://facebook.com/author"},
-		{"snapchat", "https://snapchat.com/spotlight/abc"},
+		{"snapchat", "https://snapchat.com/spotlight/"},
 		{"snapchat", "https://snapchat.com/@name"},
+		{"snapchat", "https://snapchat.com/add/someone"},
 		{"generic", "https://example.org/video"},
 	} {
 		if _, err := Normalize(c.platform, c.raw); err == nil {
@@ -236,6 +239,15 @@ for exe,args in [(p.ffmpeg,[p.ffmpeg,"-i","https://example.org/video","out.mp4"]
         pass
     else:
         raise AssertionError("unsafe child accepted")
+p.install()
+os.makedirs(p.root, exist_ok=True)
+for bad in [lambda: os.rmdir(p.root), lambda: os.mkdir(os.path.join(os.path.dirname(p.root), "escape-dir"))]:
+    try:
+        bad()
+    except PolicyError:
+        pass
+    else:
+        raise AssertionError("root escape accepted")
 `, map[string]any{"dir": t.TempDir(), "limit": 1 << 20, "proxy": "http://user:secret@127.0.0.1:12345", "runtime": "/usr/local/bin/deno", "ffmpeg": "/usr/bin/ffmpeg", "ffprobe": "/usr/bin/ffprobe"})
 }
 

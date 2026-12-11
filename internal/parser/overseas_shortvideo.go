@@ -144,19 +144,39 @@ func tikTokURLs(value any) []string {
 	return nil
 }
 
-func tikTokFirstURL(value any, preferred bool) string {
+func tikTokSelectURLs(value any, preferred bool) (string, []string) {
 	urls := tikTokURLs(value)
+	if len(urls) == 0 {
+		return "", nil
+	}
+	primaryIdx := 0
 	if preferred {
-		for _, address := range urls {
+		for i, address := range urls {
 			if strings.Contains(address, "aweme") {
-				return address
+				primaryIdx = i
+				break
 			}
 		}
 	}
-	if len(urls) > 0 {
-		return urls[0]
+	primary := urls[primaryIdx]
+	seen := map[string]bool{primary: true}
+	var backups []string
+	for i, address := range urls {
+		if i == primaryIdx || seen[address] {
+			continue
+		}
+		seen[address] = true
+		backups = append(backups, address)
+		if len(backups) >= 8 {
+			break
+		}
 	}
-	return ""
+	return primary, backups
+}
+
+func tikTokFirstURL(value any, preferred bool) string {
+	primary, _ := tikTokSelectURLs(value, preferred)
+	return primary
 }
 
 func tikTokValue(node map[string]any, keys ...string) any {
@@ -199,7 +219,7 @@ func tikTokVideo(video map[string]any) (model.Media, error) {
 	for _, entry := range Array(tikTokValue(video, "bit_rate", "bitrateInfo")) {
 		rate := Obj(entry)
 		address := tikTokValue(rate, "play_addr", "PlayAddr")
-		stream := tikTokFirstURL(address, true)
+		stream, backups := tikTokSelectURLs(address, true)
 		if stream == "" {
 			continue
 		}
@@ -224,12 +244,12 @@ func tikTokVideo(video map[string]any) (model.Media, error) {
 		q := [3]float64{width * height, bitrate, size}
 		if q[0] > quality[0] || q[0] == quality[0] && (q[1] > quality[1] || q[1] == quality[1] && q[2] > quality[2]) {
 			quality = q
-			best.URL, best.Width, best.Height, best.Duration = stream, int(width), int(height), duration
+			best.URL, best.BackupURLs, best.Width, best.Height, best.Duration = stream, backups, int(width), int(height), duration
 		}
 	}
 	if best.URL == "" {
 		address := tikTokValue(video, "play_addr", "playAddr")
-		best.URL = tikTokFirstURL(address, true)
+		best.URL, best.BackupURLs = tikTokSelectURLs(address, true)
 		addr := Obj(address)
 		best.Width = int(Number(tikTokValue(addr, "width")))
 		if best.Width == 0 {
@@ -245,7 +265,7 @@ func tikTokVideo(video map[string]any) (model.Media, error) {
 		}
 	}
 	if best.URL == "" {
-		best.URL = tikTokFirstURL(tikTokValue(video, "download_addr", "downloadAddr"), true)
+		best.URL, best.BackupURLs = tikTokSelectURLs(tikTokValue(video, "download_addr", "downloadAddr"), true)
 		best.Width, best.Height = int(Number(video["width"])), int(Number(video["height"]))
 		best.Duration = Number(video["duration"])
 	}
@@ -364,7 +384,20 @@ func overseasTikTok(ctx context.Context, c *http.Client, raw, cookie string) (*m
 		if err != nil {
 			return nil, err
 		}
-		media.Headers = Headers("", "https://www.tiktok.com/")
+		cdnCookie := ""
+		if mu, parseErr := url.Parse(media.URL); parseErr == nil && s.allowed(mu) {
+			// Forward only TikTok's anonymous CDN playback token (never user-supplied
+			// session cookies or WAF challenge cookies) and only to official *.tiktok.com hosts.
+			if rootURL, err := url.Parse("https://www.tiktok.com/"); err == nil {
+				for _, ck := range s.client.Jar.Cookies(rootURL) {
+					if ck.Name == "tt_chain_token" && ck.Value != "" {
+						cdnCookie = "tt_chain_token=" + ck.Value
+						break
+					}
+				}
+			}
+		}
+		media.Headers = Headers(cdnCookie, "https://www.tiktok.com/")
 		overseasAdd(r, media)
 	}
 	return overseasFinish(r)
